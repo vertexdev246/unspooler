@@ -20,7 +20,7 @@ const traverse = require("@babel/traverse").default;
 
 /* ---------------------------------------------------------- decoders */
 // mirror of AtobTemplate (alphabet taken from the decoder itself)
-function atobMirror(input, chars) {
+export function atobMirror(input, chars) {
   let output = "";
   let temp = "";
   for (let bc = 0, bs, buffer, idx = 0; (buffer = input.charAt(idx++)); ~buffer && ((bs = bc % 4 ? bs * 64 + buffer : buffer), bc++ % 4) ? (output += String.fromCharCode(255 & (bs >> ((-2 * bc) & 6)))) : 0) {
@@ -30,7 +30,7 @@ function atobMirror(input, chars) {
   return decodeURIComponent(temp);
 }
 // mirror of Rc4Template
-function rc4Mirror(str, key, chars) {
+export function rc4Mirror(str, key, chars) {
   const s = [];
   let j = 0;
   let x;
@@ -75,7 +75,7 @@ function crawl(ast) {
   return pp;
 }
 /** evaluate a constant expression; `env` maps identifier names to values */
-function evalConst(n, env = new Map(), lookup = null) {
+export function evalConst(n, env = new Map(), lookup = null) {
   if (lookup && t.isMemberExpression(n)) return lookup(n);
   if (t.isNumericLiteral(n) || t.isStringLiteral(n) || t.isBooleanLiteral(n)) return { v: n.value };
   if (t.isNullLiteral(n)) return { v: null };
@@ -135,7 +135,7 @@ function evalConst(n, env = new Map(), lookup = null) {
  * Returns a lookup for evalConst that reads `Z.L` when Z is bound to an object
  * literal that is never written and only ever read through plain member reads.
  */
-function constObjectLookup(scope) {
+export function constObjectLookup(scope) {
   const cache = new Map();
   const propsOf = (b) => {
     if (cache.has(b)) return cache.get(b);

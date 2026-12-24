@@ -1,0 +1,180 @@
+[
+  {
+    "edition": "V4",
+    "repo": "89996462/Quantumult-X",
+    "commit": "4f422052c11031dd085ff67b941c7eae55a15fde",
+    "path": "ycdz/mtxx.js",
+    "license": null,
+    "sha256": "9775a1b8831929a7264df847dc8c99d74633cfcc70538421367d5c8c1eabdfb0"
+  },
+  {
+    "edition": "V4",
+    "repo": "89996462/Quantumult-X",
+    "commit": "4f422052c11031dd085ff67b941c7eae55a15fde",
+    "path": "ycdz/stsq.js",
+    "license": null,
+    "sha256": "b484e799e10c92cf02e862a57e4435aef582b6af148fe979ac719a88453cf0b2"
+  },
+  {
+    "edition": "V4",
+    "repo": "89996462/Quantumult-X",
+    "commit": "4f422052c11031dd085ff67b941c7eae55a15fde",
+    "path": "ycdz/hyxc.js",
+    "license": null,
+    "sha256": "31bd52a886226a4a087eb08d00bb4900730459e1f96930e45cebd7ca6afafaa1"
+  },
+  {
+    "edition": "V4",
+    "repo": "89996462/Quantumult-X",
+    "commit": "4f422052c11031dd085ff67b941c7eae55a15fde",
+    "path": "ycdz/old.js",
+    "license": null,
+    "sha256": "74d3774b12298e307e7d9525ca6dca2631edcfcec7b812d09fc5a406491475d4"
+  },
+  {
+    "edition": "V5",
+    "repo": "89996462/Quantumult-X",
+    "commit": "4f422052c11031dd085ff67b941c7eae55a15fde",
+    "path": "ycdz/mgtv.js",
+    "license": null,
+    "sha256": "294b39f50fbb9c22ab70fa5fdd64d3e8af4e25738356ba1c9bb4de2343676094"
+  },
+  {
+    "edition": "V5",
+    "repo": "89996462/Quantumult-X",
+    "commit": "4f422052c11031dd085ff67b941c7eae55a15fde",
+    "path": "ycdz/yunting.js",
+    "license": null,
+    "sha256": "df683f657a590ab75a10b476b6b5b964aad9afd2947e916bbb3f8a57b7d31384"
+  },
+  {
+    "edition": "V5",
+    "repo": "89996462/Quantumult-X",
+    "commit": "4f422052c11031dd085ff67b941c7eae55a15fde",
+    "path": "gx/bilibili.js",
+    "license": null,
+    "sha256": "4037df12a0b635d5537d1513890536cd0a5e0f777de2777b833b2d62aa272b0f"
+  },
+  {
+    "edition": "V5",
+    "repo": "Ahaochan/js_deobfuscation",
+    "commit": "034d898ae6f4dd8266275d4224143958260404d9",
+    "path": "example/v5/jsjiami.com.v5.js",
+    "license": null,
+    "sha256": "6c37cc00216bcdf6bb715195aa1ba297223203aadf6bcfe104a76bf136134470"
+  },
+  {
+    "edition": "V5",
+    "repo": "sve1r/Rules-For-Quantumult-X",
+    "commit": "692aec6a28c0d7c1d44d69febb581632a8175e9f",
+    "path": "Scripts/Unlock/Grow.min.js",
+    "license": "MIT",
+    "sha256": "55499bf62a35d306b2c69deb5fc057444c7aa1ba4f98a5c39e7eb98580ba5c6c"
+  },
+  {
+    "edition": "V6",
+    "repo": "kuizuo/js-deobfuscator",
+    "commit": "09554cddfec48737d747f9758ae93317cb5f12b9",
+    "path": "example/jsonv6/input.js",
+    "license": "MIT",
+    "sha256": "d0352cac3e76efef715461dea690ffdd8483bf5a9408c40c8e7ec818495858ea",
+    "vendored": "v6-kuizuo-input.js.txt"
+  },
+  {
+    "edition": "V6",
+    "repo": "Ahaochan/js_deobfuscation",
+    "commit": "034d898ae6f4dd8266275d4224143958260404d9",
+    "path": "example/v6/jsjiami.com.v6.js",
+    "license": null,
+    "sha256": "cf82f32a4b9e3702b320c5d9cd64005d27b8f4861f6daeb70c2c3cacd4cfb745"
+  },
+  {
+    "edition": "V6",
+    "repo": "downdawn/JSreverse",
+    "commit": "4306daac755f3f3ac899c16bdbf3d94dfc7c4a5f",
+    "path": "猿人学/challenge16/jm.js",
+    "license": null,
+    "sha256": "7e865e4e27180a2a32f128689f6f786a0d2987d9e319392374904a734c182bd3"
+  },
+  {
+    "edition": "V7",
+    "repo": "sve1r/Rules-For-Quantumult-X",
+    "commit": "692aec6a28c0d7c1d44d69febb581632a8175e9f",
+    "path": "Scripts/AdBlock/Other/Amap.min.js",
+    "license": "MIT",
+    "sha256": "d022a1f455110c2040537447830fea1389374e34a01285e145df868770b287f0",
+    "vendored": "v7-sve1r-amap.js.txt"
+  },
+  {
+    "edition": "V7",
+    "repo": "sve1r/Rules-For-Quantumult-X",
+    "commit": "692aec6a28c0d7c1d44d69febb581632a8175e9f",
+    "path": "Scripts/AdBlock/Other/Quark.min.js",
+    "license": "MIT",
+    "sha256": "14ee91129d094645bfa86c66ccfe0a38fcb1bc10b7d6e443bf2a3ff635024cce"
+  },
+  {
+    "edition": "V7",
+    "repo": "sve1r/Rules-For-Quantumult-X",
+    "commit": "692aec6a28c0d7c1d44d69febb581632a8175e9f",
+    "path": "Scripts/AdBlock/RedNote/RedNote.min.js",
+    "license": "MIT",
+    "sha256": "be58465de7634976805963d15a673ac4ac5233ccb9133507b3366aae4f05c03a"
+  },
+  {
+    "edition": "V7",
+    "repo": "sve1r/Rules-For-Quantumult-X",
+    "commit": "692aec6a28c0d7c1d44d69febb581632a8175e9f",
+    "path": "Scripts/Unlock/FlightRadar24.min.js",
+    "license": "MIT",
+    "sha256": "9107b2c487e762cf9a9306672c70b4acce009936258c578580040b6aa616ab16"
+  },
+  {
+    "edition": "V7",
+    "repo": "Ahaochan/js_deobfuscation",
+    "commit": "034d898ae6f4dd8266275d4224143958260404d9",
+    "path": "example/v7/jsjiami.com.v7.js",
+    "license": null,
+    "sha256": "ec90df4142e72776b69c523e7f6dddf823a96847ad9ee00bfe9e661af1547f51"
+  },
+  {
+    "edition": "V7",
+    "repo": "Ahaochan/js_deobfuscation",
+    "commit": "034d898ae6f4dd8266275d4224143958260404d9",
+    "path": "example/fail/jsjiami.com.v7.1.js",
+    "license": null,
+    "sha256": "5d5d1091bdfe2bbf8a4bb007058b2d27de0e976d6c46392d7c866b1ae04d2f11"
+  },
+  {
+    "edition": "V7",
+    "repo": "89996462/Quantumult-X",
+    "commit": "4f422052c11031dd085ff67b941c7eae55a15fde",
+    "path": "ycdz/ddcs.js",
+    "license": null,
+    "sha256": "af8432869afbc7c110152413d83884c96821d877b4e3149e2415bf0d630289dc"
+  },
+  {
+    "edition": "V7",
+    "repo": "89996462/Quantumult-X",
+    "commit": "4f422052c11031dd085ff67b941c7eae55a15fde",
+    "path": "ghs/tylt.js",
+    "license": null,
+    "sha256": "015a24ac3282603f17592908d27760f28d81b01b311e9fc7651ce1680838c80e"
+  },
+  {
+    "edition": "V7",
+    "repo": "89996462/Quantumult-X",
+    "commit": "4f422052c11031dd085ff67b941c7eae55a15fde",
+    "path": "ghs/hgdj.js",
+    "license": null,
+    "sha256": "1e7c5ea5fe7d48c3f0894706ac9077de21e451df51c37e9f262a15ccc063356b"
+  },
+  {
+    "edition": "V7",
+    "repo": "echo094/decode-js",
+    "commit": "6f27631cfb60141c7c084455ea43474645d11f7d",
+    "path": "test/sojsonv7/sample_189.js",
+    "license": "GPL-3.0",
+    "sha256": "0910a02de0129052488c857bc5d437354ed95839b5d2589eff0ef08134e92e03"
+  }
+]
