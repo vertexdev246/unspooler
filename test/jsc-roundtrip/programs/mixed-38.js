@@ -1,0 +1,1 @@
+const m = {}; const f = (k, x) => (m[k] ??= []).push(x); f("a", 1); f("a", 2); console.log(m); const g = (k) => { const v = m[k] || (m[k] = { n: 1 }); return v; }; console.log(g("a"), g("b"), m.b === g("b")); let c; const h = () => (c ||= [7]); console.log(h() === h(), c.w = [1], c.w);

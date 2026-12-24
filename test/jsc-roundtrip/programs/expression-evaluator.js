@@ -1,0 +1,5 @@
+function tokenize(s){const out=[];let i=0;outer:while(i<s.length){const c=s[i];switch(true){case /\s/.test(c):i++;continue outer;case c>="0"&&c<="9":{let j=i;while(j<s.length&&/[\d.]/.test(s[j]))j++;out.push({t:"num",v:parseFloat(s.slice(i,j))});i=j;break;}case "+-*/()^".includes(c):out.push({t:c});i++;break;default:throw new SyntaxError("bad "+c+" at "+i);}}return out;}
+const prec={"+":[1,0],"-":[1,0],"*":[2,0],"/":[2,0],"^":[3,1]};
+function toRpn(ts){const o=[],st=[];for(const k of ts){if(k.t==="num")o.push(k.v);else if(k.t==="(")st.push("(");else if(k.t===")"){let x;while((x=st.pop())!=="(")o.push(x);}else{while(st.length){const top=st[st.length-1];if(top==="("||prec[top][0]<prec[k.t][0]||(prec[top][0]===prec[k.t][0]&&prec[k.t][1]))break;o.push(st.pop());}st.push(k.t);}}while(st.length)o.push(st.pop());return o;}
+const ev=r=>r.reduce((s,x)=>{if(typeof x==="number")return[...s,x];const b=s.pop(),a=s.pop();return s.concat(x==="+"?a+b:x==="-"?a-b:x==="*"?a*b:x==="/"?a/b:a**b);},[])[0];
+for(const e of["1+2*3","(1+2)*3","2^3^2","10/4-1","7 $ 2"]){try{const r=toRpn(tokenize(e));console.log(e,r.join(" "),ev(r));}catch(x){console.log(x.name,x.message);}}

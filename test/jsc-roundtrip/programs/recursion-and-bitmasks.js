@@ -1,0 +1,5 @@
+function mergeSort(a){if(a.length<2)return a;const m=a.length>>1,l=mergeSort(a.slice(0,m)),r=mergeSort(a.slice(m));const o=[];let i=0,j=0;while(i<l.length&&j<r.length)o.push(l[i]<=r[j]?l[i++]:r[j++]);return[...o,...l.slice(i),...r.slice(j)];}console.log(mergeSort([5,1,4,2,3,1]));
+function perms(a){const r=[];(function go(k){if(k===a.length){r.push(a.join(""));return;}for(let i=k;i<a.length;i++){[a[k],a[i]]=[a[i],a[k]];go(k+1);[a[k],a[i]]=[a[i],a[k]];}})(0);return r;}console.log(perms([..."abc"]));
+const queens=n=>{let c=0;const s=(r,cols,d1,d2)=>{if(r===n)return void c++;for(let k=0;k<n;k++){const a=1<<k,b=1<<(r+k),d=1<<(r-k+n);if(cols&a||d1&b||d2&d)continue;s(r+1,cols|a,d1|b,d2|d);}};s(0,0,0,0);return c;};console.log(queens(6),queens(5));
+const sieve=n=>{const s=new Uint8Array(n+1);const p=[];for(let i=2;i<=n;i++){if(s[i])continue;p.push(i);for(let j=i*i;j<=n;j+=i)s[j]=1;}return p;};console.log(sieve(50).join());
+const life=g=>g.map((r,y)=>r.map((c,x)=>{let n=0;for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++)if((dy||dx)&&g[y+dy]?.[x+dx])n++;return n===3||c&&n===2?1:0;}));console.log(life([[0,1,0],[0,1,0],[0,1,0]]));
