@@ -76,7 +76,7 @@ function outsideBindings(statement) {
 }
 
 /** statements needed to evaluate `binding`, or null if it cannot be isolated */
-function closureOf(binding, cache) {
+export function closureOf(binding, cache) {
   if (cache.has(binding)) return cache.get(binding);
   const statements = new Map(); // node -> path
   const bindings = new Set();

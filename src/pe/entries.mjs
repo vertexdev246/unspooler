@@ -11,7 +11,9 @@
 import * as t from "@babel/types";
 import { createRequire } from "module";
 
-const parser = createRequire(import.meta.url)("@babel/parser");
+const require = createRequire(import.meta.url);
+const parser = require("@babel/parser");
+const generate = require("@babel/generator").default;
 
 export const MARK = { args: "pe$args", scope: "pe$scope", self: "pe$this" };
 
@@ -88,9 +90,96 @@ export function findEntries(ast) {
   return { runtime: body.slice(0, at >= 0 ? at : end + 1), rest: body.slice(end + 1), entries: own, names };
 }
 
+/* ---------------------------------------------- calls that carry their code */
+
+/**
+ * The same idea with everything the interpreter needs in the call itself:
+ *
+ *   function add(a, b) { return run(decode([…]), ["x"], {get 0() { return c; }}, [a, b]); }
+ *
+ * An argument is known if it can be worked out from literals and the runtime.
+ */
+export function findInlineEntries(ast, sites) {
+  const { body } = ast.program;
+  const top = new Map();
+  for (const s of body) for (const n of Object.keys(t.getBindingIdentifiers(s, false, true))) top.set(n, s);
+  const machines = new Set();
+  for (const s of body) if (s.type === "FunctionDeclaration") walk(s, (n) => { if (sites.some((x) => x.loop === n)) machines.add(s.id.name); });
+  if (!machines.size) return null;
+
+  /** the statements a constant expression depends on, or null if it is none */
+  const needs = (n) => {
+    const out = new Set();
+    let ok = true;
+    walk(n, (x) => {
+      if (/^(Function|Arrow|Assignment|Update|Await|Yield|This|New|TaggedTemplate|Object)/.test(x.type)) ok = false;
+      if (x.type === "CallExpression" && !isId(x.callee)) ok = false;
+      if (x.type === "Identifier") { if (top.get(x.name)?.type === "FunctionDeclaration") out.add(x.name); else ok = false; }
+      return ok;
+    });
+    return ok ? out : null;
+  };
+  /** `{get 0() { return x; }}` or `[x, y]` as key -> variable */
+  const captures = (n) => {
+    const names = new Map();
+    if (n.type !== "ObjectExpression") return null;
+    for (const p of n.properties) {
+      const b = p.type === "ObjectMethod" ? p.body.body : null;
+      const key = p.key && !p.computed ? String(p.key.value ?? p.key.name) : null;
+      const v = b?.length === 1 && b[0].type === "ReturnStatement" ? b[0].argument : null;
+      if (key === null || !v || (p.kind !== "get" && p.kind !== "set")) return null;
+      if (p.kind === "get") { if (!isId(v)) return null; names.set(key, v.name); }
+    }
+    return names;
+  };
+
+  const entries = [];
+  const used = new Set();
+  walk(ast.program, (fn) => {
+    if (!t.isFunction(fn) || fn.generator || fn.async || fn.body.type !== "BlockStatement" || fn.body.body.length !== 1 || !fn.params.every((p) => isId(p))) return true;
+    const call = fn.body.body[0].type === "ReturnStatement" ? fn.body.body[0].argument : null;
+    if (call?.type !== "CallExpression" || !isId(call.callee) || !machines.has(call.callee.name)) return true;
+    const names = fn.params.map((p) => p.name);
+    let outer = new Map();
+    const deps = new Set([call.callee.name]);
+    let given = 0;
+    const roles = call.arguments.map((a) => {
+      if (a.type === "ThisExpression") return "self";
+      const c = captures(a);
+      if (c?.size) { outer = c; return "scope"; }
+      if (a.type === "ArrayExpression" && a.elements.length === names.length && a.elements.every((e, i) => isId(e, names[i])) && (names.length || a === call.arguments.at(-1))) { given++; return "list"; }
+      const d = a.type === "ObjectExpression" && !a.properties.length ? new Set() : needs(a);
+      if (!d) return null;
+      for (const n of d) deps.add(n);
+      return "fixed";
+    });
+    if (roles.includes(null) || given !== 1) return true;
+    for (const n of deps) used.add(n);
+    entries.push({ fn, call, roles, runtime: call.callee.name, names: outer });
+    return false;
+  });
+  if (!entries.length) return null;
+  // everything those functions need in turn
+  for (const n of used) {
+    const own = new Set();
+    walk(top.get(n), (x) => {
+      if (x.type === "VariableDeclarator") Object.keys(t.getBindingIdentifiers(x.id)).forEach((k) => own.add(k));
+      if (t.isFunction(x)) x.params.forEach((p) => Object.keys(t.getBindingIdentifiers(p)).forEach((k) => own.add(k)));
+    });
+    walk(top.get(n), (x) => { if (isId(x) && top.has(x.name) && !own.has(x.name)) used.add(x.name); });
+  }
+  const runtime = body.filter((s) => [...used].some((n) => top.get(n) === s));
+  return { runtime, rest: body.filter((s) => !runtime.includes(s)), entries, names: new Map(), whole: ast.program };
+}
+
 /** a file that starts the runtime and makes one of the calls, with marks for what the caller supplies */
 export function entryProgram(split, entry) {
-  const args = entry.call.arguments.map((a, i) => (entry.roles[i] === "id" ? JSON.stringify(a.value) : MARK[entry.roles[i]]));
+  const args = entry.call.arguments.map((a, i) => {
+    const role = entry.roles[i];
+    if (role === "fixed") return generate(a).code;
+    if (role === "list") return JSON.stringify([MARK.args, ...a.elements.map((_, k) => MARK.args + k)]) + ".slice(1)";
+    return role === "id" ? JSON.stringify(a.value) : MARK[role];
+  });
   const tail = parser.parse(`
     var ${MARK.args} = ["${MARK.args}"], ${MARK.scope} = Object.create(null), ${MARK.self} = { ${MARK.self}: 1 };
     ${MARK.scope}.${MARK.scope} = 1;
@@ -98,11 +187,25 @@ export function entryProgram(split, entry) {
   return t.file(t.program([...split.runtime, ...tail.program.body]));
 }
 
+/** the function still has the names of its parameters */
+function keepNames(params, made) {
+  const names = new Map(), taken = new Set();
+  const visit = (n, f, parent = null, key = null) => {
+    if (n.type === "Identifier" && !(parent && (key === "property" || key === "key") && !parent.computed)) f(n);
+    for (const k of t.VISITOR_KEYS[n.type] ?? []) for (const c of [].concat(n[k])) if (c) visit(c, f, n, k);
+  };
+  const all = [...made.params, ...made.body];
+  for (const n of all) visit(n, (x) => taken.add(x.name));
+  made.params.forEach((p, i) => { if (params[i] && !taken.has(params[i].name)) names.set(p.name, params[i].name); });
+  for (const n of all) visit(n, (x) => { x.name = names.get(x.name) ?? x.name; });
+}
+
 /** put the lifted bodies back; the runtime goes with the last call of it */
 export function rebuild(split, lifted) {
-  for (const { fn } of split.entries) {
+  for (const { fn, roles } of split.entries) {
     const made = lifted.get(fn);
     if (!made) continue;
+    if (roles.includes("list")) keepNames(fn.params, made);
     fn.params = made.params;
     fn.body = t.blockStatement(made.body);
   }

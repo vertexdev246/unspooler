@@ -8,7 +8,7 @@ import { createRequire } from "module";
 import { findLoops } from "./find.mjs";
 import { Lifter } from "./lift.mjs";
 import { PeError } from "./eval.mjs";
-import { findEntries, entryProgram, rebuild } from "./entries.mjs";
+import { findEntries, findInlineEntries, entryProgram, rebuild } from "./entries.mjs";
 import { findSteps, declareSteps } from "./steps.mjs";
 import { polish, polishFunction } from "./polish.mjs";
 import { StructureError } from "../vm/structure.mjs";
@@ -27,10 +27,16 @@ const SMALLEST = 12;
 const NOT_STARTED = new Set(["the VM was never started", "the dispatch loop is not inside a function"]);
 
 function locate(code) {
-  if (typeof code !== "string" || !HINTS.every((h) => h.test(code))) return null;
+  if (typeof code !== "string") return null;
+  const whole = HINTS.every((h) => h.test(code));
+  // an interpreter that is called with each function's code does without the rest
+  if (!whole && !/\bswitch\b/.test(code)) return null;
   try {
     const ast = parse(code);
-    const sites = findLoops(ast).filter((s) => s.guard);
+    const all = findLoops(ast);
+    const inline = all.length ? findInlineEntries(ast, all) : null;
+    if (inline) return { ast, sites: all, inline };
+    const sites = whole ? all.filter((s) => s.guard) : [];
     return sites.length ? { ast, sites } : null;
   } catch {
     return null;
@@ -49,9 +55,9 @@ function byFunction(code, split, sites, { deadline, debug }) {
     // a runtime may have several loops, for plain and for async functions, say
     for (const site of [...sites].slice(0, 12)) {
       try {
-        const lifter = new Lifter(ast, site, { deadline, outer: split.names });
+        const lifter = new Lifter(ast, site, { deadline, outer: entry.names ?? split.names });
         const fns = lifter.program();
-        lifted.set(entry.fn, polishFunction(fns, names));
+        lifted.set(entry.fn, polishFunction(fns, entry.names ? [...entry.names.values()] : names));
         states += lifter.states;
         sites.unshift(...sites.splice(sites.indexOf(site), 1));
         break;
@@ -64,7 +70,7 @@ function byFunction(code, split, sites, { deadline, debug }) {
   if (!lifted.size) return { code, notes: [`VM devirtualization failed: ${explain(failure)}.`], stats: { ok: false } };
   const whole = lifted.size === split.entries.length;
   const all = parse(code).program;
-  const program = rebuild(split, lifted) ?? { ...all, body: [...split.runtime, ...all.body.slice(split.runtime.length, all.body.length - split.rest.length), ...split.rest] };
+  const program = rebuild(split, lifted) ?? split.whole ?? { ...all, body: [...split.runtime, ...all.body.slice(split.runtime.length, all.body.length - split.rest.length), ...split.rest] };
   const notes = [`Devirtualized VM bytecode: ${states} blocks, ${lifted.size} of ${split.entries.length} function(s).`];
   if (!whole) notes.push(`Some functions are still bytecode: ${explain(failure)}.`);
   return {
@@ -81,7 +87,7 @@ function byFunction(code, split, sites, { deadline, debug }) {
 export function devirtualizeStackVm(code, { deadline = Date.now() + 30_000, debug = false } = {}) {
   const hit = locate(code);
   if (!hit) return { code, notes: [], stats: { ok: false } };
-  const split = findEntries(hit.ast);
+  const split = hit.inline ?? findEntries(hit.ast);
   if (split) return byFunction(code, split, hit.sites, { deadline, debug });
   const steps = findSteps(hit.ast);
   let failure = null, small = null;

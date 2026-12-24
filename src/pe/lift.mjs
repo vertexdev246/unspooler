@@ -149,6 +149,7 @@ export class Lifter {
       main.callable = true;
       main.thisv = this.given.self(sym("this", { of: main }), main.thisv);
       main.args = main.args.map((a) => this.given.self(sym("this", { of: main }), this.given.args(sym("args", { of: main }), a)));
+      for (const a of main.args) if (main.heap.has(a) && Array.isArray(a)) main.heap.set(a, a.slice());
     }
     this.functions.push(main);
     this.current = main;
@@ -162,11 +163,16 @@ export class Lifter {
   marks(root) {
     const all = [root.thisv, ...root.args];
     const args = all.find((v) => Array.isArray(v) && v[0] === MARK.args);
+    // the same values one by one, in an array the runtime may write to
+    const list = all.find((v) => Array.isArray(v) && v[0] === MARK.args + 0) ?? all.findLast((v) => Array.isArray(v) && !v.length);
     const self = all.find((v) => isPlain(v) && !Array.isArray(v) && v[MARK.self] === 1);
     this.scope = all.find((v) => isPlain(v) && !Array.isArray(v) && v[MARK.scope] === 1);
-    if (!args) throw new PeError("the runtime repacks its arguments");
+    if (!args && !list) throw new PeError("the runtime repacks its arguments");
     const swap = (mark) => (by, v) => (mark && v === mark ? by : v);
-    this.given = { args: swap(args), self: swap(self) };
+    this.given = {
+      args: args ? swap(args) : (by, v) => { if (v === list) list.forEach((_, key) => { v[key] = sym("member", { obj: by, key }); }); return v; },
+      self: swap(self),
+    };
   }
 
   /** the variables around the function, which it shares with code that is not lifted */

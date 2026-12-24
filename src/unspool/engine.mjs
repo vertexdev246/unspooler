@@ -14,6 +14,8 @@ import { unwrapFunctions } from "./unwrap.mjs";
 import { unpackDynamic, execute, mayGenerateCode } from "./unpack.mjs";
 import { inlineDecoders } from "./decoders.mjs";
 import { foldConstants, inlineProxies, removeDeadBranches, unflattenSwitches, removeAntiDebug, normalizeLiterals } from "./simplify.mjs";
+import { unflattenMachines } from "./flow.mjs";
+import { inlineEval, usesDirectEval, undoMixedArithmetic, removeUnusedCalculations, splitFunctionTables, inlineBoundBuiltins, removeSelfChecks, removeIdentityCalls, foldRandomTests, joinDeclarations } from "./cleanup.mjs";
 
 // absent until / unless the VM devirtualizer is part of the build
 const vmModule = await import("../vm/index.mjs").catch(() => null);
@@ -289,18 +291,38 @@ export async function unspool(input, options = {}) {
 
     // 4. generic, behaviour-preserving techniques
     const evidence = !!detected || steps.length > 0 || OBFUSCATION_EVIDENCE.test(code);
-    const context = { QuickJS, evidence, isMachineName };
+    const context = { QuickJS, evidence, isMachineName, notes };
     const techniques = [
       ["unwrap-functions", /=>/, (a) => unwrapFunctions(a, { deadline: started + limits.timeMs })],
+      ["inline-eval", /\beval\s*\(\s*["'`]/, inlineEval],
       ["constant-folding", /["'`\d[\]]/, foldConstants],
       ["dead-code", /\bif\b|\?|&&|\|\||\bwhile\b|\breturn\b|\bbreak\b|\bcontinue\b|\bthrow\b/, removeDeadBranches],
       ["string-decoder", /[\w$\]]\s*\(\s*(-\s*)?[\d"'!)]/, inlineDecoders],
       ["proxy-inlining", /./, inlineProxies],
       ["control-flow", /\bswitch\b/, unflattenSwitches],
+      ["control-flow", /\bswitch\b/, unflattenMachines],
+      ["arithmetic", /[&|]/, undoMixedArithmetic],
+      ["dead-code", /\brandom\b/, foldRandomTests],
+      ["function-table", /\[\s*function\b/, splitFunctionTables],
+      ["bound-builtins", /\bbind\b/, inlineBoundBuiltins],
+      ["identity-calls", /\(\s*[\w$\u0080-\uffff]+\s*\(\s*[[{]/, removeIdentityCalls],
+      ["unused-code", /./, removeUnusedCalculations],
       ["anti-debug", /debugger/, removeAntiDebug],
       ["literals", /\\[xu]|\[\s*["']|0[xXbBoO][0-9a-fA-F]/, normalizeLiterals],
+      ["declarations", /\b(var|let)\s+[\w$]+\s*[,;]/, joinDeclarations],
     ];
     let progressed = false;
+    // timers and warnings show in the sandbox, so this is not compared there
+    const cleared = /\b(now|navigator|toString|setInterval|setTimeout)\b/.test(code) ? removeSelfChecks(ast, context) : null;
+    if (cleared) {
+      const next = clean(generate(ast));
+      if (accept(next)) {
+        record(cleared.title, "anti-debug", cleared.why, code, next);
+        code = next;
+        continue;
+      }
+      ast = parse(code);
+    }
     for (const [technique, hint, apply] of techniques) {
       if (!hint.test(code)) continue;
       let result;
@@ -340,9 +362,13 @@ export async function unspool(input, options = {}) {
   }
 
   // readable names last, so every step before it can be compared by name
-  const rename = recovered ? options.rename === true : options.rename !== false;
+  let rename = recovered ? options.rename === true : options.rename !== false;
   let final = code;
   try {
+    if (rename && /\beval\s*\(|\bwith\s*\(/.test(code) && usesDirectEval(parse(code))) {
+      rename = false;
+      notes.push("names were kept, because `eval` may look variables up by name");
+    }
     if (rename) {
       const r = renameCode(code, detected);
       final = r.code;
