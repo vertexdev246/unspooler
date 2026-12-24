@@ -16,6 +16,7 @@ self.onmessage = (e) => {
         strings: r.stats?.stringConcealing?.strings ?? [],
         stats: r.stats,
         errors: r.errors,
+        virtualized: r.virtualized ?? null,
         detection,
         timeMs: Math.round(performance.now() - started),
       },

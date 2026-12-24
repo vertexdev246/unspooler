@@ -3692,19 +3692,28 @@ export function deobfuscate(code, options = {}) {
   const ctx = { stats: {}, errors: [], detected: detectObfuscator(code).best?.id ?? null };
   // companion files (e.g. a js-virtualizer VM): deobfuscate them too, then
   // read their opcode tables
-  if (options.companions && options.companions.length) {
-    ctx.jsvTables = [];
-    for (const text of options.companions) {
-      let table = opNamesFromVmSource(text);
-      if (!table) {
-        try { table = opNamesFromVmSource(deobfuscate(text, { rename: false }).code); } catch { table = null; }
+  // (only once a virtualized function turns up: deobfuscating a VM takes seconds)
+  const companions = options.companions || [];
+  let tables = null;
+  ctx.jsv = {
+    companions: companions.length,
+    tables() {
+      if (tables) return tables;
+      tables = [];
+      for (const text of companions) {
+        let table = opNamesFromVmSource(text);
+        if (!table) {
+          try { table = opNamesFromVmSource(deobfuscate(text, { rename: false }).code); } catch { table = null; }
+        }
+        if (table) tables.push(table);
       }
-      if (table) ctx.jsvTables.push(table);
-    }
-  }
+      return tables;
+    },
+    unresolved: null, // set by unJsVirtualizer; shared by every round's ctx
+  };
   runAllPasses(ast, ctx, options);
   const out = generate(ast);
-  return { code: out, stats: ctx.stats, errors: ctx.errors };
+  return { code: out, stats: ctx.stats, errors: ctx.errors, virtualized: ctx.jsv.unresolved };
 }
 
 /**

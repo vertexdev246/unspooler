@@ -25,6 +25,10 @@ passes. Supported today:
 | **jjencode / aaencode** | Symbol / kaomoji encodings decoded statically. |
 | **jfogs**, **gnirts**, **js-virtualizer** | Decoded / lifted where the shape is proven. |
 
+**js-virtualizer** shuffles its opcode numbers on every build, so its output can only be
+read together with the VM file generated alongside it. Attach that file with **Add VM
+file**; Unspooler asks for it when an input needs one.
+
 Everything is **shape-matched**: constructs that don't match a known obfuscator
 template are left untouched, so Unspooler never guesses and never changes behaviour.
 

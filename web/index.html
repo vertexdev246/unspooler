@@ -59,7 +59,14 @@
           <label class="linklike" for="file">Open file</label>
           <input type="file" id="file" accept=".js,.txt,text/javascript" hidden />
           <button class="linklike" id="paste">Paste</button>
+          <button class="linklike" id="vm-add" title="js-virtualizer only: the VM file generated with this script, needed to read its bytecode">Add VM file</button>
+          <input type="file" id="vm-file" accept=".js,.cjs,.mjs,.txt,text/javascript" aria-label="js-virtualizer VM file" hidden />
         </div>
+      </div>
+      <div id="vm-bar" class="vm-bar" hidden>
+        <span class="vm-label">VM file</span>
+        <span id="vm-name" class="vm-name"></span>
+        <button class="linklike" id="vm-remove">Remove</button>
       </div>
       <div id="input" class="editor"></div>
     </div>
