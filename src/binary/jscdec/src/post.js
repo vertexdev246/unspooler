@@ -18,7 +18,7 @@ function kids(e) {
     case 'yield': return e.e ? [['e', e.e]] : [];
     case 'cond': return [['c', e.c], ['a', e.a], ['b', e.b]];
     case 'assign': return [['target', e.target], ['value', e.value]];
-    case 'arr': return e.elems.map((x, i) => [i, x]).filter(x => x[1]);
+    case 'seq': case 'arr': return e.elems.map((x, i) => [i, x]).filter(x => x[1]);
     case 'obj': return e.props.flatMap((p, i) => [...(p.computed ? [[`k${i}`, p.key]] : []), [`v${i}`, p.value]]).filter(x => x[1]);
     case 'tmpl': return e.parts.map((x, i) => [i, x]).filter(x => typeof x[1] === 'object');
     case 'fn': {
@@ -64,7 +64,7 @@ function childBlocks(s) {
   const r = [];
   switch (s.t) {
     case 'if': r.push(s.a); if (s.b) r.push(s.b); break;
-    case 'while': case 'dowhile': case 'for': case 'forin': r.push(s.body); break;
+    case 'while': case 'dowhile': case 'for': case 'forin': r.push(s.body); if (s.upd) r.push(s.upd); break;
     case 'try': r.push(s.body); if (s.catchBody) r.push(s.catchBody); if (s.finallyBody) r.push(s.finallyBody); break;
     case 'switch': for (const c of s.cases) r.push(c.body); break;
     case 'fndecl': r.push(s.info.body); break;
@@ -352,7 +352,7 @@ function foldDecls(list) {
 }
 
 function foldObjectDestruct(list, counts, writes) {
-  for (const s of list) for (const b of childBlocks(s)) foldObjectDestruct(b, counts, writes);
+  for (const s of list) if (s.t !== 'fndecl') for (const b of childBlocks(s)) foldObjectDestruct(b, counts, writes);
   for (let i = 0; i < list.length; i++) {
     const s = list[i];
     if (s.t === 'var' && !isTemp(s.name) && ID.test(s.name) && s.e && s.e.k === 'member' && s.e.prop === s.name && s.e.obj.k === 'call' && s.e.obj.fn.k === 'id' && s.e.obj.fn.name === 'require') {
@@ -516,6 +516,14 @@ function dropGuards(list) {
   }
 }
 
+/** Put a copy of the loop's update in front of every `continue` that runs it. */
+function copyUpdate(list, upd, label, nested = false) {
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    if (s.t === 'continue' && (s.label ? s.label === label : !nested)) { list.splice(i, 0, ...structuredClone(upd)); i += upd.length; }
+    else if (s.t !== 'fndecl') for (const b of childBlocks(s)) copyUpdate(b, upd, label, nested || ['while', 'dowhile', 'for', 'forin'].includes(s.t));
+  }
+}
 function shapeLoops(list) {
   for (const s of list) for (const b of childBlocks(s)) shapeLoops(b);
   const { neg } = require('./decompile');
@@ -529,6 +537,21 @@ function shapeLoops(list) {
       } else if (f.t === 'if' && f.b && !f.a.length && f.b.length === 1 && f.b[0].t === 'break' && !f.b[0].label) {
         s.c = f.c;
         s.body.shift();
+      }
+    }
+    if (s.t === 'while' && s.upd) {
+      const upd = s.upd;
+      delete s.upd;
+      if (upd.length && !upd.every(x => x.t === 'expr')) {
+        copyUpdate(s.body, upd, s.label);
+        s.body.push(...upd);
+      } else if (upd.length) {
+        const prev = list[i - 1];
+        const own = prev?.t === 'var' && prev.kind === 'let' && !prev.destruct && prev.e && usesName({ t: 'expr', e: s.c }, prev.name) && usesName(upd[0], prev.name) && !list.slice(i + 1).some(x => usesName(x, prev.name));
+        const loop = { t: 'for', init: own ? { name: prev.name, e: prev.e } : null, c: s.c.k === 'lit' && s.c.v === true ? null : s.c, update: upd.length === 1 ? upd[0].e : { k: 'seq', elems: upd.map(x => x.e) }, body: s.body, label: s.label, pos: s.pos };
+        if (own) { list.splice(i - 1, 2, loop); i--; } else list[i] = loop;
+        foldTrailingContinueGuards(loop.body);
+        continue;
       }
     }
     if (s.t === 'while' && s.c.k === 'lit' && s.c.v === true && s.body.length >= 3 && i >= 2) {
@@ -687,7 +710,7 @@ function recoverParams(info) {
     const s = body[i];
     // parameters are bound before anything else runs
     if (!(s.t === 'decl' || s.t === 'fndecl' || (s.t === 'var' && !hasEff(s.e)) || (s.t === 'var' && s.e.k === 'cond'))) break;
-    if (s.t === 'var' && s.e && s.e.k === 'id' && isParam(s.e.name) && info.params.includes(s.e.name) && !isTemp(s.name)) {
+    if (s.t === 'var' && s.e && s.e.k === 'id' && isParam(s.e.name) && info.params.includes(s.e.name) && !isTemp(s.name) && !s.destruct) {
       if (s.name.startsWith('{') && body.some((st, idx2) => idx2 !== i && usesName(st, s.e.name))) continue;
       if (isObfName(s.name)) {
         const oldName = s.name;
@@ -947,7 +970,7 @@ function inferExprName(e, map) {
     if (keys.includes('id') && keys.includes('key')) return 'keyInfo';
     return 'opts';
   }
-  if (e.k === 'fn') return e.info?.name && ID.test(e.info.name) && !RESERVED.has(e.info.name) ? e.info.name : 'fn';
+  if (e.k === 'fn') return e.info?.name && ID.test(e.info.name) && !isObfName(e.info.name) && !RESERVED.has(e.info.name) ? e.info.name : 'fn';
   if (e.k === 'arr') return 'list';
   return null;
 }

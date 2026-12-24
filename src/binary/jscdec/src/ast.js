@@ -78,7 +78,7 @@ function expr(e, ind = '') {
     case 'call':
       if (e.recv) return callee(e, ind) + '.call(' + [e.recv, ...e.args].map(a => expr(a, ind)).join(', ') + ')';
       return callee(e, ind) + (e.opt ? '?.' : '') + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
-    case 'new': return 'new ' + paren(e.fn, 19, ind) + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
+    case 'new': return 'new ' + (callsInside(e.fn) ? '(' + expr(e.fn, ind) + ')' : paren(e.fn, 19, ind)) + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
     case 'bin': case 'logic': {
       if (e.step) return '(n => ' + e.op + e.op + 'n)(' + expr(e.l, ind) + ')'; // ++ on a value that may be a string or bigint
       if (e.op === '??' || e.op === '&&' || e.op === '||') {
@@ -86,7 +86,7 @@ function expr(e, ind = '') {
         if (mixed(e.l) || mixed(e.r)) return [e.l, e.r].map(x => (mixed(x) || prec(x) <= PREC[e.op] && !(x === e.l && x.op === e.op) ? '(' + expr(x, ind) + ')' : expr(x, ind))).join(' ' + e.op + ' ');
       }
       const p = PREC[e.op] || 10;
-      const left = e.op === '**' ? paren(e.l, p + 1, ind) : paren(e.l, p, ind);
+      const left = e.op === '**' ? (e.l.k === 'un' || e.l.k === 'await' || (e.l.k === 'lit' && (e.l.v < 0 || Object.is(e.l.v, -0))) ? '(' + expr(e.l, ind) + ')' : paren(e.l, p + 1, ind)) : paren(e.l, p, ind);
       const assoc = (e.op === '&&' || e.op === '||') && e.r.k === 'logic' && e.r.op === e.op;
       const right = e.op === '**' || assoc ? paren(e.r, p, ind) : paren(e.r, p + 1, ind);
       return left + ' ' + e.op + ' ' + right;
@@ -97,6 +97,7 @@ function expr(e, ind = '') {
     case 'assign': return expr(e.target, ind) + ' ' + e.op + ' ' + paren(e.value, 2, ind);
     case 'await': return 'await ' + paren(e.e, 15, ind);
     case 'yield': return 'yield' + (e.delegate ? '*' : '') + (e.e ? ' ' + paren(e.e, 2, ind) : '');
+    case 'seq': return e.elems.map(x => paren(x, 2, ind)).join(', ');
     case 'spread': return '...' + paren(e.e, 2, ind);
     case 'tostr': return 'String(' + expr(e.e, ind) + ')';
     case 'tmpl': return '`' + e.parts.map(p => (typeof p === 'string' ? p.replace(/[`\\]|\$\{/g, '\\$&').replace(/\r/g, '\\r').replace(/\n/g, '\\n') : '${' + expr(p, ind) + '}')).join('') + '`';
@@ -110,6 +111,8 @@ function expr(e, ind = '') {
     default: return '/*?' + e.k + '*/';
   }
 }
+/** `new a.b()()` would construct a.b, so a constructor that comes from a call needs parentheses. */
+const callsInside = (e) => e.k === 'call' || e.k === 'tagged' || ((e.k === 'member' || e.k === 'index') && callsInside(e.obj));
 function callee(e, ind) {
   const f = e.fn;
   if (f.k === 'member' || f.k === 'index') {

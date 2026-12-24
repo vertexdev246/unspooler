@@ -74,7 +74,10 @@ P.defineAccessor = function (target, key, getter, setter, out) {
   if (obj && fns.every(([, f]) => f.k === 'fn' || (f.k === 'id' && this.tempDefs.get(f.name)?.k === 'fn'))) {
     const props = fns.map(([kind, f]) => ({ kind, key: name ?? key, computed: name === null, value: this.takeFn(f, out) || this.tempDefs.get(f.name) }));
     const p = name === null ? -1 : obj.props.findIndex(x => x.kind === 'pending' && x.key === name);
-    if (p >= 0) obj.props.splice(p, 1, ...props); else obj.props.push(...props);
+    if (p >= 0) { // a getter and setter pair has two placeholders
+      obj.props.splice(p, 1, ...props);
+      obj.props = obj.props.filter(x => !(x.kind === 'pending' && x.key === name));
+    } else obj.props.push(...props);
     return;
   }
   const props = fns.map(([k, value]) => ({ key: k, value, kind: 'init' }));
@@ -102,6 +105,12 @@ P.matchSpread = function (i, iterable, st, out) {
 
 /** `const [a, , b = 1, ...c] = iterable` */
 P.matchArrayDestruct = function (ins, i, iterable, st, out) {
+  const before = new Set(this.doneTry);
+  const r = this.arrayDestruct(ins, i, iterable, st, out);
+  if (r === null) this.doneTry = before;
+  return r;
+};
+P.arrayDestruct = function (ins, i, iterable, st, out) {
   const q = this.insns;
   if (!(starOp(q[i + 1]) !== null && this.isPropName(q[i + 2], 'next') && starOp(q[i + 3]) !== null && q[i + 4]?.name === 'LdaFalse')) return null;
   const done = starOp(q[i + 5]);
@@ -127,6 +136,8 @@ P.matchArrayDestruct = function (ins, i, iterable, st, out) {
   for (let k = this.at.get(h.start); k < end; k++) { const e = elementAt(k); if (e) { els.push(e); k = e.body; } }
   if (!els.length) return null;
 
+  this.doneTry = this.doneTry || new Set();
+  this.handlers.filter(x => x.start >= h.start && x.start < disp.cont).forEach(x => this.doneTry.add(x)); // V8's iterator closing, not a try in the source
   const names = [], pat = { defs: {}, rest: -1 }, after = [];
   const s = this.clone(st); s.acc = null;
   const before = [];
@@ -173,8 +184,6 @@ P.matchArrayDestruct = function (ins, i, iterable, st, out) {
   out.push({ t: 'var', kind: 'const', name: '[]', e: iterable, destruct: names, pat }, ...after);
   st.regs = s.regs; st.ctxRegs = s.ctxRegs; st.chain = s.chain;
   st.acc = null;
-  this.doneTry = this.doneTry || new Set();
-  this.handlers.filter(x => x.start >= h.start && x.start < disp.cont).forEach(x => this.doneTry.add(x));
   return this.idxAt(disp.cont);
 };
 

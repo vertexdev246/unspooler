@@ -74,6 +74,7 @@ P.doLoop = function (jl, i, st, out, parent) {
   if (hasForIn) {
     stBody.forinKey = null;
   }
+  ctx.body = body;
   this.walk(header, jl.off, stBody, body, ctx);
   this.flush(stBody, body);
   let stmt;
@@ -81,6 +82,7 @@ P.doLoop = function (jl, i, st, out, parent) {
     stmt = { t: 'forin', decl: 'const', name: ctx.forin.key, e: ctx.forin.obj, body };
   } else {
     stmt = { t: 'while', c: E.lit(true), body };
+    if (ctx.updateAt !== undefined) stmt.upd = body.splice(ctx.updateAt); // `continue` still runs this part
   }
   if (ctx.label) stmt.label = ctx.label;
   out.push(stmt);
@@ -89,11 +91,13 @@ P.doLoop = function (jl, i, st, out, parent) {
   return this.at.get(exit);
 };
 
-P.isUpdateJump = function (t, l) {
-  if (!l || l.cont < 0 || t == null || t <= l.header || t > l.cont || l.cont - t > 25) return false;
+/** Whether offset t starts the update part of loop l; `any` also accepts updates that are not simple counters. */
+P.isUpdateJump = function (t, l, any) {
+  if (!l || l.cont < 0 || t == null || t <= l.header || t > l.cont || (!any && l.cont - t > 25)) return false;
   const i0 = this.at.get(t), i1 = this.at.get(l.cont);
   if (i0 === undefined || i1 === undefined) return false;
   const slice = this.insns.slice(i0, i1);
+  if (any) return slice.every(x => !this.isJumpIns(x) && !/^(Return|Throw|ReThrow|SuspendGenerator)$/.test(x.name));
   return slice.length <= 6 && slice.every(x => /^(LdaZero|LdaSmi|Ldar|Lda(Immutable)?(Current)?ContextSlot|Inc|Dec|AddSmi|SubSmi|Star\d*|Sta(Current)?ContextSlot|PopContext|Mov)$/.test(x.name));
 };
 P.doJump = function (ins, i, end, st, out, loop) {
@@ -122,6 +126,13 @@ P.doJump = function (ins, i, end, st, out, loop) {
   }
   for (let l = loop; l; l = l.parent) {
     if (this.isUpdateJump(t, l)) {
+      l.updateOff = t;
+      out.push({ t: 'continue', label: l === this.realLoop(loop) ? null : this.labelFor(l) });
+      return i + 1;
+    }
+  }
+  for (let l = this.realLoop(loop); l; l = this.realLoop(l.parent)) {
+    if (this.isUpdateJump(t, l, true)) {
       l.updateOff = t;
       out.push({ t: 'continue', label: l === this.realLoop(loop) ? null : this.labelFor(l) });
       return i + 1;
@@ -215,7 +226,9 @@ P.doCond = function (ins, i, end, st, out, loop, ifctx) {
     const r = this.trySwitch(ins, i, Jexpr, st, out, loop, end);
     if (r !== null) return r;
   }
-  { const cf = this.constCond(cont); if (cf === true) { st.acc = st.tested; return i + 1; } if (cf === false) return this.idxAt(t); }
+  const thenLast = this.insns[this.idxAt(t) - 1];
+  const hasElse = thenLast && this.isUncond(thenLast) && this.jt(thenLast) > t;
+  { const cf = this.constCond(cont); if (cf === true && !hasElse) { st.acc = st.tested; return i + 1; } if (cf === false) return this.idxAt(t); }
 
   if (ifctx && t === ifctx.target && out.length === ifctx.start && (kind === 'F' || kind === 'nnull' || kind === 'nundef')) {
     ifctx.cond = E.logic('&&', ifctx.cond, cont);
@@ -510,8 +523,7 @@ P.ternary = function (ins, i, t, last, Jexpr, cont, st, out, loop) {
 
 P.valueMerge = function (ins, i, t, Jexpr, cont, st, out, loop, kind) {
   const isBool = kind === 'F' || kind === 'T';
-  const lhs = isBool ? (kind === 'F' ? neg(cont) : Jexpr) : Jexpr.l;
-  const raw = kind === 'F' && Jexpr.k === 'un' && Jexpr.op === '!' ? Jexpr.e : lhs;
+  const raw = kind === 'F' ? cont : kind === 'T' ? Jexpr : Jexpr.l;
   const sT = this.clone(st); const oT = [];
   sT.acc = st.tested || null;
   this.walk(ins.off + ins.len, t, sT, oT, loop);
@@ -674,7 +686,10 @@ P.tryFinally = function (h, st, out, loop) {
   (this.finStack = this.finStack || []).push(fin);
   this.flush(st, out);
   const own = new Set([pro.tok, pro.exc, pro.msg].map(o => -7 - o));
-  const made = this.promote([...this.regsWritten(h.start, tryEnd)].filter(r => this.liveAt(h.handler).has(r) || this.liveAt(pro.fb).has(r)), st, out, own);
+  const made = this.promote([
+    ...[...this.regsWritten(h.start, tryEnd)].filter(r => this.liveAt(h.handler).has(r) || this.liveAt(pro.fb).has(r)),
+    ...[...this.regsWritten(pro.fb, disp.dispatchStart)].filter(r => this.liveAt(disp.dispatchStart).has(r)),
+  ], st, out, own);
   const stT = this.clone(st); const oT = [];
   this.walk(h.start, tryEnd, stT, oT, loop);
   this.flush(stT, oT);
@@ -706,7 +721,8 @@ P.doTry = function (h, i, end, st, out, loop) {
   this.flush(stT, oT);
   const ti = this.at.get(tryEnd);
   let after = null;
-  const jl = ti !== undefined ? this.insns[ti] : null;
+  let jl = ti !== undefined ? this.insns[ti] : null;
+  if (jl && /^(Ldar|LdaUndefined)$/.test(jl.name) && this.isUncond(this.insns[ti + 1]) && !this.accLive(this.jt(this.insns[ti + 1]))) jl = this.insns[ti + 1]; // a completion value nobody reads
   if (jl && this.isUncond(jl) && this.jt(jl) > h.handler) after = this.jt(jl);
   const catchEnd = after !== null ? after : end;
   const stC = this.clone(st);

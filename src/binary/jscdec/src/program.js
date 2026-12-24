@@ -11,7 +11,10 @@ const MODES_V124 = { 0: 'let', 1: 'const', 2: 'using', 3: 'var', 8: 'private', 9
 const MODES = { 0: 'let', 1: 'const', 2: 'using', 3: 'using', 4: 'var' };
 const smiv = (w) => w && w.w8 ? (w.lo === 0 ? w.hi : ((w.lo | 0) >> 1)) : ((w.v | 0) >> 1);
 
+// V8 keeps one shared string per Latin-1 character, laid out in order
+const SINGLE_CHARS_V124 = Array.from({ length: 256 }, (_, c) => ['ro:0:' + (16944 + 24 * c), { type: 'string', value: String.fromCharCode(c) }]);
 const W8_REFS = new Map([
+  ...SINGLE_CHARS_V124,
   ...Object.entries(require('../templates/ro-v12.4-x64.json')),
   ...Object.entries({
     'root:3': { type: 'uninitialized_value' }, 'root:4': { type: 'undefined' }, 'root:5': { type: 'hole' },

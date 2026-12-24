@@ -78,6 +78,8 @@ P.arrLiteral = function (o) {
   }
   return E.arr(elems);
 };
+const isBoolean = (e) => (e.k === 'lit' && typeof e.v === 'boolean') || (e.k === 'un' && (e.op === '!' || e.op === 'delete')) ||
+  (e.k === 'bin' && /^([=!]==?|[<>]=?|in|instanceof)$/.test(e.op)) || (e.k === 'logic' && isBoolean(e.l) && isBoolean(e.r));
 P.fresh = function (e) {
   if (e.k === 'obj') return E.obj(e.props.map(p => ({ ...p })));
   if (e.k === 'arr') return E.arr(e.elems.slice());
@@ -106,6 +108,7 @@ P.emitStore = function (st, out, target) {
     return;
   }
   { const cls = this.classOf(v); if (cls && target.classBinding) { st.acc = { e: v, used: true }; return; } }
+  if (target.selfBinding) return;
   if (target.k === 'id' && target.computedField) { (this.fieldKeys = this.fieldKeys || []).push({ field: target.name, key: v, computed: true }); st.acc = { e: v, used: true }; return; }
   if (target.k === 'id' && typeof target.name === 'string' && target.name[0] === '.') return; // V8 internals (.home_object)
   // after a store the value IS the target; keeping the expression would evaluate it twice (++c)
@@ -235,7 +238,10 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
     case 'TestUndefined': { const a = this.take(st); put(E.bin('===', a, E.undef())); return nextI; }
     case 'TestUndetectable': { const a = this.take(st); put(E.bin('==', a, E.lit(null))); return nextI; }
     case 'TestTypeOf': { const a = this.take(st); put(E.bin('===', E.un('typeof', a), E.lit(TYPEOF[o[0]] || 'object'))); return nextI; }
-    case 'ToBoolean': { const a = st.acc && st.acc.e; if (a && a.k === 'arr' && !a.elems.length) { this.take(st); put(E.lit(true)); } return nextI; }
+    case 'ToBoolean': { const a = st.acc && st.acc.e; if (a && a.k === 'arr' && !a.elems.length) { this.take(st); put(E.lit(true)); }
+      // only `!!x` keeps the converted value; a jump tests it either way
+      else if (a && !isBoolean(a) && !this.isCond(this.insns[nextI] || ins)) { this.take(st); put(E.un('!', E.un('!', a))); }
+      return nextI; }
     case 'ToNumber': { const a = this.take(st); put(E.un('+', a)); return nextI; }
     case 'ToNumeric': { const a = this.take(st); put(a.k === 'lit' && ['number', 'string'].includes(typeof a.v) && !/n$/.test(a.v) ? E.lit(Number(a.v)) : { k: 'tonum', e: a }); return nextI; }
     case 'ToName': return nextI;
@@ -249,7 +255,8 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
           if (this.insns[k].name === 'Mov' && this.insns[k].ops[1] === 2) { mIdx = k; break; }
         }
         if (cIns && mIdx > i) {
-          let args = this.regList(st, cIns.ops[1], cIns.ops[2]);
+          for (let k = i + 1; this.insns[k] !== cIns; k++) if (this.insns[k].name === 'Mov') this.step(this.insns[k], k, end, st, out, loop); // arguments moved into place
+        let args = this.regList(st, cIns.ops[1], cIns.ops[2]);
           if (cIns.name === 'ConstructWithSpread' && args.length) args[args.length - 1] = E.spread(args[args.length - 1]);
           this.flush(st, out);
           out.push({ t: 'expr', e: E.call(E.id('super'), args) });
@@ -329,6 +336,7 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
         if (this.insns[k].name === 'Mov' && this.insns[k].ops[1] === 2) { mIdx = k; break; }
       }
       if (cIns && mIdx > i) {
+        for (let k = i + 1; this.insns[k] !== cIns; k++) if (this.insns[k].name === 'Mov') this.step(this.insns[k], k, end, st, out, loop); // arguments moved into place
         let args = this.regList(st, cIns.ops[1], cIns.ops[2]);
         if (cIns.name === 'ConstructWithSpread' && args.length) args[args.length - 1] = E.spread(args[args.length - 1]);
         this.flush(st, out);
@@ -503,6 +511,7 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
 };
 
 P.defineProp = function (target, key, kexpr, v, out) {
+  if (kexpr?.k === 'id' && kexpr.name === '.brand') return; // marks an object that has the class's private methods
   if (/^Class(MembersInit|StaticInit)$/.test(this.sfi.kind) && target.k === 'id' && target.name === 'this') {
     if (kexpr?.k === 'id' && kexpr.name[0] === '.' && !kexpr.computedField) return; // private-method brand
     if (kexpr?.k === 'id' && kexpr.name[0] === '#') { key = kexpr.name; kexpr = null; }

@@ -93,7 +93,7 @@ class FnDec {
     for (const r of regs) {
       if (this.vars.has(r) || skip.has(r)) continue;
       const cur = st.regs.get(r);
-      if (cur && (cur.k === 'raw' || cur.k === 'classdesc')) continue;
+      if (cur && ((cur.k === 'raw' && /^\/\*/.test(cur.text)) || cur.k === 'classdesc')) continue;
       const n = this.newVar();
       this.mutable.add(n);
       out.push(cur && cur.k !== 'undef' ? { t: 'var', kind: 'let', name: n, e: cur } : { t: 'decl', kind: 'let', names: [n] });
@@ -205,6 +205,7 @@ class FnDec {
     if (nm && nm[0] === '#' && sc.modes[slot - 2 - sc.extSlot] === 'private') return { ...E.member(this.brandObj || E.id('this'), nm), slot: true };
     if (nm && nm[0] === '.' && sc.type === 'class' && nm !== '.brand' && nm !== '.home_object' && nm !== '.static_home_object') return { ...E.id(nm), computedField: true };
     if (nm && sc.type === 'class') return { ...E.id(nm), classBinding: true };
+    if (!nm && sc.selfName && sc.fnName) return { ...E.id(sc.fnName), selfBinding: true }; // a named function expression, captured by its own closures
     return E.id(nm || ('ctx' + depth + '_' + slot));
   }
 
@@ -246,6 +247,7 @@ class FnDec {
     let i = this.at.get(off);
     while (i < this.insns.length && this.insns[i].off < end) {
       const ins = this.insns[i];
+      if (loop?.updateOff === ins.off && loop.body === out && ins.off < end) { this.flush(st, out); loop.updateAt = out.length; }
       this.curPos = this.srcPosAt(ins.off);
       const prevLen = out.length;
       const hr = this.tryRange(ins.off, end);
