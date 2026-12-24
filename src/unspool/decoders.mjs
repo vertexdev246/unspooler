@@ -12,7 +12,7 @@ import { evaluateBatch } from "./sandbox.mjs";
 
 const MUTATORS = new Set(["push", "pop", "shift", "unshift", "splice", "reverse", "sort", "fill", "set", "add", "delete"]);
 const MAX_CALLS = 20000;
-const DECODER_HINT = /fromCharCode|charCodeAt|\batob\b|decodeURIComponent|unescape|\.split\(|\.shift\(|\[\s*["']/;
+const DECODER_HINT = /fromCharCode|charCodeAt|\batob\b|decodeURIComponent|unescape|\.split\(|\.shift\(|\[\s*["']|["'`]\s*\[[^;]*\^/;
 
 const isStatementInList = (p) => Array.isArray(p.container) && p.listKey === "body";
 /** the enclosing statement (member of a statement list) */
@@ -156,6 +156,18 @@ export function inlineDecoders(ast, { QuickJS, isMachineName }) {
   });
   if (!sites.length) return null;
 
+  // a program's own hash or checksum also takes a constant now and then, but it
+  // is mostly given data; a decoder is given constants all over the program
+  const constantCalls = new Map(); // binding -> distinct constant calls
+  for (const s of sites) {
+    const b = s.path.scope.getBinding(s.name);
+    if (!constantCalls.has(b)) constantCalls.set(b, new Set());
+    constantCalls.get(b).add(generate(s.path.node, { compact: true, comments: false }));
+  }
+  const isProgramLogic = (b) =>
+    constantCalls.get(b).size < 3 &&
+    b.referencePaths.some((r) => r.key === "callee" && r.parentPath.isCallExpression() && !r.parentPath.node.arguments.every(constantArg) && !r.findParent((p) => p.scope === b.path.scope && p.isFunction()));
+
   const statements = new Map();
   const declared = new Map(); // name -> binding, the flattened setup must be unambiguous
   const usable = new Map(); // binding -> boolean
@@ -178,7 +190,7 @@ export function inlineDecoders(ast, { QuickJS, isMachineName }) {
     return ok;
   };
 
-  const chosen = sites.filter((s) => admit(s.binding) && declared.get(s.name) === s.path.scope.getBinding(s.name) && !within(s.path, statements));
+  const chosen = sites.filter((s) => !isProgramLogic(s.path.scope.getBinding(s.name)) && admit(s.binding) && declared.get(s.name) === s.path.scope.getBinding(s.name) && !within(s.path, statements));
   if (!chosen.length) return null;
 
   // outermost statements only, in source order

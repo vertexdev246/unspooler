@@ -170,6 +170,7 @@ export function devirtualize(code, options = {}) {
     notes.push(`VM devirtualization failed: ${known ? err.message ?? err.value?.message : "internal error: " + err.message}`);
     notes.push(machine?.seen.size ? "Returning the input unchanged; see the disassembly for what was decoded." : "Returning the input unchanged.");
     stats.ok = false;
+    stats.limited = err instanceof LimitError;
     if (machine) stats.instructions = machine.seen.size;
     stats.timings.total = +(now() - started).toFixed(1);
     if (options.debug) stats.error = err;
@@ -178,7 +179,7 @@ export function devirtualize(code, options = {}) {
   try {
     const ast = parse(code);
     lap("parse");
-    machine = new Machine(ast, { maxSteps: options.maxSteps ?? 2e8 });
+    machine = new Machine(ast, { maxSteps: options.maxSteps ?? 2e8, deadline: options.deadline });
     lap("boot");
     const { root, byPc } = liftAll(machine);
     lap("lift");

@@ -15,7 +15,7 @@ import { foldConstants, inlineProxies, removeDeadBranches, unflattenSwitches, re
 // absent until / unless the VM devirtualizer is part of the build
 const vmModule = await import("../vm/index.mjs").catch(() => null);
 
-export const LIMITS = { iterations: 40, inputBytes: 20 * 1024 * 1024, outputBytes: 40 * 1024 * 1024, timeMs: 90_000, legacyRuns: 3 };
+export const LIMITS = { iterations: 40, inputBytes: 20 * 1024 * 1024, outputBytes: 40 * 1024 * 1024, timeMs: 90_000, vmTimeMs: 20_000, legacyRuns: 3 };
 
 const PASS_TITLES = {
   unPack: "Unpack Function() packer", unStringEncoding: "Decode escaped strings", unEvalPack: "Decode eval / Function payload",
@@ -46,6 +46,17 @@ function hash(s) {
   return `${s.length}:${a >>> 0}:${b >>> 0}`;
 }
 
+/**
+ * Did a rewrite drop everything a program was seen doing? Weaker than
+ * sameBehaviour on purpose: the exact passes may remove self-defence and
+ * console blockers, which does change what the sandbox records.
+ */
+function losesProgram(before, runAfter) {
+  if (!before.ok || !before.events.length) return false;
+  const after = new Set(runAfter().events);
+  return !before.events.some((e) => after.has(e));
+}
+
 const clean = (code) => generate(parse(code));
 
 /**
@@ -61,6 +72,7 @@ export async function unspool(input, options = {}) {
   let stats = {};
   let disassembly = null;
   let vmFailure = null;
+  let vmGaveUp = false; // hit its limit once; later iterations would only hit it again
   const QuickJS = await loadSandbox();
   const onStep = options.onStep || (() => {});
 
@@ -118,9 +130,10 @@ export async function unspool(input, options = {}) {
     detected ||= detectObfuscator(code).best?.id ?? null;
 
     // 1. virtual machine: recover the program from its bytecode
-    if (vmModule && ast && vmModule.isJsConfuserVm(code)) {
+    if (vmModule && ast && !vmGaveUp && vmModule.isJsConfuserVm(code)) {
       try {
-        const r = vmModule.devirtualize(code, { rename: false });
+        const r = vmModule.devirtualize(code, { rename: false, deadline: Math.min(started + limits.timeMs, Date.now() + limits.vmTimeMs) });
+        vmGaveUp = !!r.stats?.limited;
         const lifted = r.code && r.code !== code;
         // a failure is only worth reporting if nothing else explains the code
         if (lifted) notes.push(...(r.notes || []));
@@ -141,13 +154,26 @@ export async function unspool(input, options = {}) {
     if (legacyDirty && legacyRuns < limits.legacyRuns) {
       legacyRuns++;
       legacyDirty = false;
-      const passes = [];
-      try {
-        const r = deobfuscate(code, {
+      let passes = [];
+      const reverse = (extra) => {
+        passes = [];
+        return deobfuscate(code, {
           rename: false,
           companions: options.companions,
           onPass: (name, did, snapshot) => passes.push({ name, did, code: snapshot() }),
+          ...extra,
         });
+      };
+      try {
+        let r = reverse();
+        if (r.code !== code && losesProgram(run(code), () => run(r.code))) {
+          r = reverse({ keepCalls: true });
+          if (losesProgram(run(code), () => run(r.code))) {
+            notes.push("known-obfuscator passes: a rewrite removed what the program does in the sandbox and was discarded");
+            passes = [];
+            r = { code, errors: r.errors, stats: {}, virtualized: r.virtualized };
+          }
+        }
         errors = r.errors;
         virtualized = r.virtualized ?? null;
         for (const [k, v] of Object.entries(r.stats || {})) stats[k] = v;
