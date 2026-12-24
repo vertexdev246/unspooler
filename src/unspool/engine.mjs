@@ -17,6 +17,7 @@ import { foldConstants, inlineProxies, removeDeadBranches, unflattenSwitches, re
 import { unflattenMachines } from "./flow.mjs";
 import { splitDispatchers, splitScopeArrays, inlineObjectMakers } from "./dispatch.mjs";
 import { inlineEval, usesDirectEval, undoMixedArithmetic, removeUnusedCalculations, splitFunctionTables, inlineBoundBuiltins, removeSelfChecks, removeIdentityCalls, foldRandomTests, joinDeclarations, tidyLeftovers } from "./cleanup.mjs";
+import { settleCaches, inlineBuiltinNames, dropDummyParameters, inlineCallHelpers, removeImpossibleTests, removeIdleTimers } from "./calls.mjs";
 
 // absent until / unless the VM devirtualizer is part of the build
 const vmModule = await import("../vm/index.mjs").catch(() => null);
@@ -302,9 +303,14 @@ export async function unspool(input, options = {}) {
       ["scope-arrays", /=\s*\[\s*\]/, splitScopeArrays],
       ["object-makers", /\[\s*\d+\s*,/, inlineObjectMakers],
       ["constant-folding", /["'`\d[\]]/, foldConstants],
+      ["first-use-values", /\|\|\s*\(/, settleCaches],
+      ["builtins", /=\s*(\/|[A-Z]\w+[.[])/, inlineBuiltinNames],
+      ["impossible-tests", /[!=]==?/, removeImpossibleTests],
       ["dead-code", /\bif\b|\?|&&|\|\||\bwhile\b|\breturn\b|\bbreak\b|\bcontinue\b|\bthrow\b/, removeDeadBranches],
       ["string-decoder", /[\w$\]]\s*\(\s*(-\s*)?[\d"'!)]/, inlineDecoders],
       ["proxy-inlining", /./, inlineProxies],
+      ["dummy-parameters", /=/, dropDummyParameters],
+      ["call-wrappers", /\(/, inlineCallHelpers],
       ["control-flow", /\bswitch\b/, unflattenSwitches],
       ["control-flow", /\bswitch\b/, unflattenMachines],
       ["arithmetic", /[&|]/, undoMixedArithmetic],
@@ -320,7 +326,7 @@ export async function unspool(input, options = {}) {
     ];
     let progressed = false;
     // timers and warnings show in the sandbox, so this is not compared there
-    const cleared = /\b(now|navigator|toString|setInterval|setTimeout)\b/.test(code) ? removeSelfChecks(ast, context) : null;
+    const cleared = /\b(now|navigator|toString|setInterval|setTimeout)\b/.test(code) ? removeSelfChecks(ast, context) ?? removeIdleTimers(ast, context) : null;
     if (cleared) {
       const next = clean(generate(ast));
       if (accept(next)) {

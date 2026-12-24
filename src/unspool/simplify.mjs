@@ -23,6 +23,7 @@ function mayBeConstant(n, depth = 0) {
     case "ConditionalExpression": return [n.test, n.consequent, n.alternate].every((x) => mayBeConstant(x, depth + 1));
     case "MemberExpression": return mayBeConstant(n.object, depth + 1) && (!n.computed || mayBeConstant(n.property, depth + 1));
     case "CallExpression": return (n.callee.type === "MemberExpression" || n.callee.type === "Identifier" || t.isFunction(n.callee)) && mayBeConstant(n.callee, depth + 1) && n.arguments.every((a) => mayBeConstant(a, depth + 1));
+    case "NewExpression": return t.isIdentifier(n.callee, { name: "RegExp" }) && n.arguments.every((a) => mayBeConstant(a, depth + 1));
     default: return false;
   }
 }
@@ -228,12 +229,23 @@ export function inlineProxies(ast, { isMachineName, evidence }) {
 
 /* ----------------------------------------------- opaque predicates, dead code */
 
-const hoists = (node) => {
-  let found = false;
-  t.traverseFast(node, (n) => {
-    if ((n.type === "VariableDeclaration" && n.kind === "var") || n.type === "FunctionDeclaration") found = true;
-  });
-  return found;
+/** does removing `node` take away a declaration that code outside it still uses? */
+const hoists = (node, scope) => {
+  const names = new Set();
+  let unknown = false;
+  (function walk(n) {
+    if (t.isFunctionDeclaration(n)) return void names.add(n.id.name);
+    if (t.isFunction(n)) return;
+    if (t.isVariableDeclaration(n, { kind: "var" })) for (const id of Object.keys(t.getBindingIdentifiers(n))) names.add(id);
+    for (const k of t.VISITOR_KEYS[n.type] ?? []) for (const c of [].concat(n[k])) if (c) walk(c);
+  })(node);
+  const inside = (p) => !!p.find((q) => q.node === node);
+  for (const name of names) {
+    const b = scope.getBinding(name);
+    if (!b) unknown = true;
+    else if (inside(b.path) && ![...b.referencePaths, ...b.constantViolations].every(inside)) unknown = true;
+  }
+  return unknown;
 };
 const lexical = (body) => body.some((s) => t.isFunctionDeclaration(s) || t.isClassDeclaration(s) || (t.isVariableDeclaration(s) && s.kind !== "var"));
 
@@ -254,7 +266,7 @@ export function removeDeadBranches(ast) {
         const v = literalTruth(p.node.test);
         if (v === null) return;
         const dead = v ? p.node.alternate : p.node.consequent;
-        if (dead && hoists(dead)) return;
+        if (dead && hoists(dead, p.scope)) return;
         branches++;
         replaceWithBranch(p, v ? p.node.consequent : p.node.alternate);
       },
@@ -277,7 +289,7 @@ export function removeDeadBranches(ast) {
       },
     },
     WhileStatement(p) {
-      if (literalTruth(p.node.test) !== false || hoists(p.node.body)) return;
+      if (literalTruth(p.node.test) !== false || hoists(p.node.body, p.scope)) return;
       branches++;
       p.remove();
     },
@@ -285,7 +297,7 @@ export function removeDeadBranches(ast) {
       const list = p.node.body || p.node.consequent;
       const cut = list.findIndex((s) => t.isReturnStatement(s) || t.isThrowStatement(s) || t.isBreakStatement(s) || t.isContinueStatement(s));
       if (cut < 0) return;
-      const keep = list.filter((s, i) => i <= cut || hoists(s) || lexical([s]));
+      const keep = list.filter((s, i) => i <= cut || hoists(s, p.scope) || lexical([s]));
       unreachable += list.length - keep.length;
       if (keep.length !== list.length) list.splice(0, list.length, ...keep);
     },

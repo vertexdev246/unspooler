@@ -51,7 +51,8 @@ function outsideBindings(statement) {
   const visit = (p, name) => {
     const b = p.scope.getBinding(name);
     if (!b) {
-      if (!SAFE_GLOBALS.has(name)) ok = false;
+      const plain = name === "Function" && p.parentPath.isMemberExpression() && p.key === "object" && t.isIdentifier(p.parent.property, { name: "prototype" });
+      if (!SAFE_GLOBALS.has(name) && !plain) ok = false;
       return;
     }
     if (!b.path.find((q) => q.node === root)) out.add(b);

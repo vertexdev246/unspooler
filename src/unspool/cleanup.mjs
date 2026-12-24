@@ -26,6 +26,15 @@ export function inlineEval(ast) {
       } catch {
         return;
       }
+      if (body.directives.length === 0 && body.body.length === 1 && p.parentPath.isExpressionStatement() && /^(Debugger|If|Try|Throw|Expression)/.test(body.body[0].type)) {
+        let declares = false;
+        t.traverseFast(body, (n) => { if (/Declaration$/.test(n.type)) declares = true; });
+        if (!declares) {
+          p.parentPath.replaceWith(body.body[0]);
+          count++;
+          return;
+        }
+      }
       if (body.directives.length || body.body.length !== 1 || body.body[0].type !== "ExpressionStatement") return;
       p.replaceWith(body.body[0].expression);
       count++;
@@ -118,6 +127,9 @@ function effects(path, out, { returns = false } = {}) {
       if (c.type === "Identifier" && c.name === "Symbol" && !p.scope.getBinding("Symbol")) return;
       if (c.type !== "MemberExpression") return no(p);
       const key = keyOf(c);
+      // looking at source text
+      if (key === "toString" && !p.node.arguments.length && (c.object.type === "Identifier" ? p.scope.getBinding(c.object.name)?.path.isFunction() || !p.scope.getBinding(c.object.name) : /^Function\.prototype\b/.test(generate(c.object)))) return;
+      if (/^(match|indexOf|includes|charCodeAt)$/.test(key) && (key === "charCodeAt" || p.node.arguments.every((a) => isLiteralNode(a) || a.type === "RegExpLiteral"))) return;
       const global = c.object.type === "Identifier" && !p.scope.getBinding(c.object.name) && Object.hasOwn(PURE_CALLS, c.object.name) ? PURE_CALLS[c.object.name] : undefined;
       if (global === null || global?.has(key)) return;
       // a method of an array nothing else uses
@@ -374,7 +386,7 @@ export function removeSelfChecks(ast, { evidence, notes }) {
 /* ------------------------------------------------ predicates over Math.random */
 
 /** `x = Math.random() * 100; if (x > 99999)` never happens */
-export function foldRandomTests(ast) {
+export function foldRandomTests(ast, { QuickJS }) {
   const root = programPath(ast);
   let count = 0;
   const bound = (n) => {
@@ -395,7 +407,39 @@ export function foldRandomTests(ast) {
       count++;
     },
   });
-  return count ? { title: "Remove opaque predicates and dead code", why: `${count} test(s) of a random number against a bound it cannot reach` } : null;
+  // `(x * x + x) % 2 === 0` for a random whole number x: try every x
+  const asked = [];
+  const ask = (p) => {
+    if (asked.length >= 2000 || isLiteralNode(p.node)) return;
+    let variable = null, top = 0, reads = 0;
+    const plain = (n, scope) => {
+      if (n.type === "Identifier") {
+        const b = scope.getBinding(n.name), init = b?.path.isVariableDeclarator() && !b.constantViolations.length ? b.path.node.init : null;
+        const whole = binary(init, "|") && init.right.type === "NumericLiteral" && init.right.value === 0 ? bound(init.left) : null;
+        if (whole === null || whole > 20000 || (variable && variable !== n.name)) return false;
+        variable = n.name;
+        top = Math.ceil(whole);
+        reads++;
+        return true;
+      }
+      if (n.type === "NumericLiteral" || n.type === "StringLiteral" || n.type === "BooleanLiteral") return true;
+      if (n.type === "BinaryExpression" || n.type === "LogicalExpression") return plain(n.left, scope) && plain(n.right, scope);
+      return n.type === "UnaryExpression" && n.operator !== "delete" && plain(n.argument, scope);
+    };
+    if (plain(p.node, p.scope) && reads) asked.push({ p, code: `(function () { var first; for (var ${variable} = 0; ${variable} < ${top}; ${variable}++) { var now = !!(${generate(p.node)}); if (${variable} === 0) first = now; else if (now !== first) return null; } return first; })()` });
+  };
+  root.traverse({
+    IfStatement(p) { ask(p.get("test")); },
+    ConditionalExpression(p) { ask(p.get("test")); },
+    WhileStatement(p) { ask(p.get("test")); },
+  });
+  const results = asked.length ? evaluateBatch(QuickJS, "", asked.map((a) => a.code)) : null;
+  results?.forEach((r, i) => {
+    if (r?.[0] !== "b") return;
+    asked[i].p.replaceWith(t.booleanLiteral(r[1]));
+    count++;
+  });
+  return count ? { title: "Remove opaque predicates and dead code", why: `${count} test(s) of a random number that come out the same for every number it can be` } : null;
 }
 
 /* ------------------------------------------------------- split declarations */
@@ -485,6 +529,14 @@ export function tidyLeftovers(ast, { evidence, isMachineName }) {
       p.node.arguments = [];
       wrappers++;
     },
+    ExpressionStatement(p) {
+      // `void 53;`
+      const e = p.node.expression;
+      const value = e.type === "UnaryExpression" && e.operator === "void" ? e.argument : e;
+      if (!Array.isArray(p.container) || !(isLiteralNode(value) || (value.type === "Identifier" && value.name === "undefined"))) return;
+      p.remove();
+      wrappers++;
+    },
     VariableDeclaration(p) {
       const [d] = p.node.declarations;
       if (p.node.kind !== "const" || p.node.declarations.length !== 1 || d.id.type !== "Identifier" || d.init?.type !== "FunctionExpression" || d.init.id || !isMachineName(d.id.name) || !Array.isArray(p.container)) return;
@@ -494,5 +546,5 @@ export function tidyLeftovers(ast, { evidence, isMachineName }) {
     },
   });
   const total = copies + wrappers + functions;
-  return total ? { title: "Tidy up", why: `${copies} copy(ies) of variables that never change, ${wrappers} empty wrapper(s) or return(s), ${functions} function(s) written as constants` } : null;
+  return total ? { title: "Tidy up", why: `${copies} copy(ies) of variables that never change, ${wrappers} empty wrapper(s), value(s) or return(s), ${functions} function(s) written as constants` } : null;
 }
