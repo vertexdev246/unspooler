@@ -117,6 +117,7 @@ class Program {
       this.refs = new Map(this.h.start === 0x18 || this.bcMap <= 43 ? W8_V113_REFS : W8_REFS);
       // a table calibrated for exactly this build (tools/calibrate-jsc.cjs) wins over the guesses
       for (const [k, idx] of Object.entries(RO_MULTI.tables[this.vhash] || {})) this.refs.set(k, { type: 'string', value: RO_MULTI.strs[idx] });
+      for (const [k, sym] of Object.entries(RO_MULTI.runtime?.[this.vhash]?.syms || {})) if (sym === 'null' || sym === 'hole') this.refs.set(k, { type: sym });
       return;
     }
     const fallbackVhash = { 0xa9: 'a8eb6c86', 0xaa: '6ed61d9d', 0xab: '0b16a189', 0xae: 'b327e0e5', 0xb3: '4bb8f07c' }[this.retCode];
@@ -162,7 +163,11 @@ class Program {
     const numMap = this.sfiMap === 17 ? 20 : this.sfiMap + 5;
     const bigIntMap = this.sfiMap === 17 ? 48 : this.bcMap - 2;
     if (m === numMap) { const b = rawBytes(o, 1, this.h.W === 8 ? 2 : 3); return { kind: 'num', value: b.readDoubleLE(0) }; }
-    if (m === bigIntMap) { const b = rawBytes(o, 2, o.size); return { kind: 'bigint', value: '0x' + b.readBigUInt64LE(0).toString(16).toUpperCase() + 'n' }; }
+    if (m === bigIntMap) { const b = rawBytes(o, 2, o.size); // bit 0 of the field before the digits is the sign, the next 30 bits the digit count
+      const field = o.words[1].w8 ? o.words[1].lo >>> 0 : o.words[1].v >>> 0;
+      let n = 0n;
+      for (let i = (field >>> 1 & 0x3fffffff) - 1; i >= 0; i--) n = (n << 64n) | b.readBigUInt64LE(i * 8);
+      return { kind: 'bigint', value: (field & 1 ? '-' : '') + '0x' + n.toString(16).toUpperCase() + 'n' }; }
     if (m === this.objDescMap) return { kind: 'objdesc', obj: o };
     if (o.size === 3 && m >= 600 && o.words[1]?.t === 'raw' && (o.words[2]?.t === 'obj' || o.words[2]?.t === 'root')) return { kind: 'arrdesc', obj: o };
     if ((o.size === 8 && m >= 600 && o.words[1]?.t === 'raw') || (o.size === 9 && m === 12 && o.words[1]?.t === 'raw' && o.words[1].v === 14 && o.words[2]?.t === 'raw')) return { kind: 'classdesc', obj: o };
