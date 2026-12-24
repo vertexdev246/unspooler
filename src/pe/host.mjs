@@ -75,8 +75,14 @@ export function makeHost(I) {
   math.pow = lazy((a, b) => I.binary("**", a, b));
   define("Math", Object.create(null), math);
   define("JSON", Object.create(null), {
-    parse: (s) => { try { return mark(JSON.parse(s)); } catch (e) { throw new GuestThrow(e); } },
-    stringify: (v) => JSON.stringify(v),
+    parse: (s, revive) => {
+      try {
+        return mark(JSON.parse(s, typeof revive === "function" ? function (k, v) { return I.call(revive, this, [k, v]); } : undefined));
+      } catch (e) {
+        throw e instanceof GuestThrow || !(e instanceof SyntaxError) ? e : new GuestThrow(e);
+      }
+    },
+    stringify: (v, ...how) => JSON.stringify(v, ...how),
   });
   const mark = (v) => { if (isObj(v)) { alloc(v); for (const x of Object.values(v)) mark(x); } return v; };
 

@@ -12,6 +12,7 @@
  *   - fields the next iteration overwrites before it reads them.
  */
 import { MARK } from "./entries.mjs";
+import { STEP } from "./steps.mjs";
 import { Sym, sym, walk, mapChildren, same } from "../vm/sym.mjs";
 import * as opt from "../vm/opt.mjs";
 import { Evaluator, Env, Halt, Fork, GuestThrow, PeError, Report, Ret, isPlain } from "./eval.mjs";
@@ -29,10 +30,14 @@ export class Lifter {
    * @param site what find.mjs found: {loop, path, guard}
    * @param outer for a single function (see entries.mjs): the variables around
    * it, by the name the runtime knows them under
+   * @param steps for a program that runs in several calls (see steps.mjs): what
+   * each of them declares
    */
-  constructor(ast, site, { deadline, maxSteps, outer = null } = {}) {
+  constructor(ast, site, { deadline, maxSteps, outer = null, steps = null } = {}) {
     this.site = site;
     this.outer = outer;
+    this.steps = steps;
+    this.stage = 0;
     const I = (this.I = new Evaluator({ deadline, maxSteps }));
     I.haltLoop = site.loop;
     I.guard = site.guard;
@@ -92,6 +97,14 @@ export class Lifter {
   program() {
     const root = this.boot();
     if (this.outer) this.marks(root);
+    const reached = (this.reached = [root.thisv, ...root.args]);
+    if (this.steps) {
+      const { global } = this.I.host;
+      root.call = global[STEP];
+      delete global[STEP];
+      root.thisv = undefined;
+      root.args = [];
+    }
     this.found = [];
     this.slots = new Map(); // variables of the runtime that change while it runs
     this.touched = new Map(); // arrays made while booting that change later -> what they held
@@ -103,7 +116,7 @@ export class Lifter {
     this.I.lifting = true;
     this.booted = this.I.count;
     this.mutated = new Set(); // objects of the first call that change later
-    this.rootHeap = this.contents(this.reach([root.thisv, ...root.args], true));
+    this.rootHeap = this.contents(this.reach(reached, true));
     for (let round = 0; ; round++) {
       if (round > 200) throw new PeError("the machine state could not be described");
       try {
@@ -121,6 +134,7 @@ export class Lifter {
     this.sites = new Map();
     this.cells = new WeakMap();
     this.cellCount = 0;
+    this.records = new Map(); // variables that hold something of the runtime's (see isRecord)
     this.cellOf = new Map(); // by number, as a state's key names them
     this.states = 0;
     this.registers = new Map();
@@ -138,7 +152,7 @@ export class Lifter {
     }
     this.functions.push(main);
     this.current = main;
-    this.markCells([main.thisv, ...main.args]);
+    this.markCells(this.steps ? this.reached : [main.thisv, ...main.args]);
     for (let i = 0; i < this.functions.length; i++) this.lift(this.functions[i]);
     this.link();
     return this.functions;
@@ -365,6 +379,8 @@ export class Lifter {
   cellGet(o, k) {
     if (Array.isArray(o)) { if (typeof k !== "number") return k === "length" ? o.length : Array.prototype[k]; }
     else if (!this.isBox(o)) { o = this.owner(o, k); if (!o) return undefined; }
+    const kept = this.records.get(`${this.cells.get(o).id}.${k}`);
+    if (kept) return kept.value;
     return this.emit("var", { v: this.variable(o, k) });
   }
 
@@ -374,6 +390,9 @@ export class Lifter {
     if (Array.isArray(o) && k === "length") return;
     const known = this.cells.get(o).vars.has(String(k));
     const dst = this.variable(o, k);
+    const place = `${this.cells.get(o).id}.${k}`;
+    if (this.isRecord(v)) { this.records.set(place, { cell: o, value: v }); return; }
+    this.records.delete(place);
     // markers such as "not initialised yet" are the runtime's own
     if (v !== null && (typeof v === "object" || typeof v === "symbol") && !(v instanceof Sym) && !this.I.host.nameOf(v) && (typeof v === "symbol" || (isPlain(v) && !Array.isArray(v) && this.isStatic(v)))) return;
     if (v === undefined && !known && this.phase === "entry") return;
@@ -381,6 +400,13 @@ export class Lifter {
   }
 
   // -------------------------------------------------------- machine state
+  /** an object of the runtime with functions of its own, such as a running iteration, is no value of the program */
+  isRecord(v) {
+    const node = v !== null && typeof v === "object" && this.nodeOf.get(v);
+    if (!node || node.type !== "ObjectExpression" || this.cells.has(v)) return false;
+    return (node.isRecord ??= node.properties.some((p) => p.type === "ObjectMethod" || (p.type === "ObjectProperty" && /Function/.test(p.value.type))));
+  }
+
   /** objects that belong to the machine state */
   reach(roots, all = false) {
     const seen = new Set();
@@ -432,7 +458,7 @@ export class Lifter {
    * puts back, and the registers its program values have to be moved to.
    */
   capture(env, settle, names = null) {
-    const parts = [], saved = new Map(), moves = [], seen = new Map(), stacks = [];
+    const parts = [], saved = new Map(), moves = [], seen = new Map(), stacks = [], cells = new Set();
     const put = (s) => parts.push(s);
     const register = (path, v) => {
       let i = this.registers.get(path);
@@ -455,7 +481,7 @@ export class Lifter {
         return v;
       }
       const cell = this.cells.get(v);
-      if (cell) { put("c" + cell.id); return v; }
+      if (cell) { cells.add(v); put("c" + cell.id); return v; }
       if (seen.has(v)) { put("@" + seen.get(v)); return v; }
       if (this.I.host.nameOf(v) && inContainer && settle) { put("R"); return register(path, v); }
       if (type === "function") {
@@ -494,10 +520,15 @@ export class Lifter {
         saved.set(v, copy);
         if (holds) {
           const at = parts.length;
-          for (let i = 0; i < v.length; i++) copy[i] = visit(v[i], `${path}[${i}]`, edge + "[]", true);
+          let own = "";
+          for (let i = 0; i < v.length; i++) {
+            const from = parts.length;
+            copy[i] = visit(v[i], `${path}[${i}]`, edge + "[]", true);
+            if (this.isRecord(v[i])) own += `${i}:${parts.slice(from).join("")};`;
+          }
           parts.length = at;
-          put("[" + v.length + "]");
-          stacks.push({ path, length: v.length, at });
+          put("[" + v.length + own + "]");
+          if (!own) stacks.push({ path, length: v.length, at });
           return v;
         }
         put("[");
@@ -505,7 +536,7 @@ export class Lifter {
         put("]");
         return v;
       }
-      if (inContainer && settle) { seen.delete(v); put("R"); return register(path, v); }
+      if (inContainer && settle && !this.isRecord(v)) { seen.delete(v); put("R"); return register(path, v); }
       const copy = {};
       saved.set(v, copy);
       put("{");
@@ -527,10 +558,16 @@ export class Lifter {
       put(s.key + "=");
       slots.set(s.key, visit(s.env.v[s.i], s.key, s.key, false));
     }
+    const records = new Map();
+    if (settle) for (const [place, { cell, value }] of this.records) {
+      if (!cells.has(cell)) continue;
+      put(place + "=");
+      records.set(place, { cell, value: visit(value, place, place, false) });
+    }
     for (const o of this.touched.keys()) if (!saved.has(o)) saved.set(o, o.slice()); // filled while running
     const key = parts.join("");
     for (const x of stacks) parts[x.at] = "[*]";
-    return { key, shape: stacks.length ? parts.join("") : key, stacks, saved, slots, moves, env };
+    return { key, shape: stacks.length ? parts.join("") : key, stacks, saved, slots, records, moves, env };
   }
 
   /**
@@ -601,7 +638,28 @@ export class Lifter {
     return state.next;
   }
 
+  /**
+   * The program handed over a value and stopped; its caller stores that and
+   * calls again, which carries on where it was.
+   */
+  proceed(result) {
+    if (!this.steps || !this.current.root) return result;
+    const { call } = this.current;
+    const { reached } = this.I;
+    for (;;) {
+      const { name } = this.steps[this.stage];
+      this.I.reached = () => new Ret(result);
+      let value;
+      try { value = call(); } finally { this.I.reached = reached; }
+      if (name) this.effects.push({ t: "setGlobal", name, val: this.I.value(value) });
+      if (++this.stage >= this.steps.length) return undefined;
+      result = call();
+    }
+  }
+
   restore(state) {
+    this.stage = state.stage ?? 0;
+    this.records = new Map(state.records);
     this.put(state.saved);
     for (const s of this.slots.values()) s.env.v[s.i] = state.slots.has(s.key) ? state.slots.get(s.key) : undefined;
   }
@@ -660,7 +718,7 @@ export class Lifter {
       else if (a.caught) { const { value } = thrown; guard(() => a.caught(at, value)); }
     }
     if (thrown) throw thrown;
-    return c instanceof Ret ? c.v : undefined;
+    return this.proceed(c instanceof Ret ? c.v : undefined);
   }
 
   /** every way one step can go, as a tree of conditions */
@@ -690,7 +748,15 @@ export class Lifter {
           this.found = [];
           return this.merge({ t: "fork", cond: e.cond, at, effects: this.effects, yes: go([...choices, true]), no: go([...choices, false]) });
         }
-        if (e instanceof Halt) out = { t: "next", state: this.capture(e.env, true) };
+        if (e instanceof Halt) {
+          out = { t: "next", state: this.capture(e.env, true) };
+          if (this.steps && this.current.root) {
+            const { state } = out;
+            state.stage = this.stage;
+            state.key = `${this.stage}:${state.key}`;
+            state.shape = `${this.stage}:${state.shape}`;
+          }
+        }
         else if (e instanceof Report || e.value instanceof Error) out = { t: "bad", error: e.error ?? e.value };
         else if (e instanceof GuestThrow) out = { t: "thr", val: e.value };
         else throw e;
@@ -822,7 +888,11 @@ export class Lifter {
       block.stmts.push(...node.effects.slice(from));
       if (node.t === "ret") block.term = { t: "ret", val: node.val };
       else if (node.t === "thr") block.term = { t: "thr", val: node.val };
-      else if (node.t === "bad") block.term = { t: "thr", val: sym("new", { fn: sym("glob", { name: node.error.name }), args: [node.error.message] }) };
+      else if (node.t === "bad" && this.I.vague.has(node.error)) {
+        // this one can happen: do it again and take down what they say
+        this.I.exact = true;
+        throw new Restart();
+      } else if (node.t === "bad") block.term = { t: "thr", val: sym("new", { fn: sym("glob", { name: node.error.name }), args: [node.error.message] }) };
       else {
         const state = place(node.state);
         this.settle(block, state.moves);
@@ -835,6 +905,8 @@ export class Lifter {
     const start = this.explore(() => {
       this.put(fn.heap);
       this.resetSlots();
+      this.records.clear();
+      this.stage = 0;
     }, () => (fn.root ? fn.call.apply(fn.thisv, fn.args) : this.I.meta.get(fn.call).run(fn.thisv, fn.args)));
     this.fix(start);
     fn.entryChoices = [];
@@ -857,12 +929,14 @@ export class Lifter {
     const exc = sym("exc");
     this.phase = "catch";
     const inside = !this.site.path.includes(guard);
+    this.I.sprung = !inside;
     const tree = this.explore(() => this.restore(state), () => {
       if (!inside) return this.resume(state.env, new GuestThrow(exc));
       this.I.trip = guard;
       this.I.tripped = exc;
       return this.resume(state.env);
     });
+    if (!this.I.sprung) return []; // the loop is left before it gets to the `try`
     if (tree.t === "thr" && tree.val === exc) return [];
     if (tree.t !== "next") return []; // the loop ends before anything can go wrong
     tree.state = place(tree.state);

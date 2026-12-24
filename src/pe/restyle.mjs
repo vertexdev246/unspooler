@@ -27,6 +27,7 @@ export function restyle(body) {
   const root = t.program(body);
   foldExits(root);
   restoreForOf(root);
+  freshVariables(root);
   // `x = +x + 1` -> `x++`
   walk(root, (n) => {
     for (const k of ["expression", "update"]) {
@@ -80,4 +81,31 @@ function jumps(n) {
   if (n.type === "ContinueStatement") return true;
   if (t.isFunction(n)) return false;
   return children(n).some(jumps);
+}
+
+/**
+ * A variable that every round of a loop sets anew, and that functions made in
+ * the loop refer to, is one variable per round: `let x = …` in the loop.
+ */
+function freshVariables(root) {
+  const isLoop = (n) => /^(For|While|DoWhile|ForIn|ForOf)Statement$/.test(n.type);
+  const mentions = (n, name) => { let c = 0; walk(n, (x) => { if (isId(x, name)) c++; }); return c; };
+  const inFunction = (n, name) => { let hit = false; walk(n, (x) => { if (t.isFunction(x) && mentions(x, name)) hit = true; }); return hit; };
+  lists(root, (list, holder) => {
+    for (const s of list) {
+      if (s.type !== "VariableDeclaration" || s.kind !== "var") continue;
+      s.declarations = s.declarations.filter((d) => {
+        if (d.init || !isId(d.id)) return true;
+        const { name } = d.id;
+        let place = null;
+        walk(holder, (n) => { if (isLoop(n) && n.body.type === "BlockStatement" && mentions(n.body, name) === mentions(holder, name) - 1) place = n.body.body; });
+        const at = place?.findIndex((x) => mentions(x, name)) ?? -1;
+        const e = at >= 0 && place[at].type === "ExpressionStatement" && place[at].expression;
+        if (!e || e.type !== "AssignmentExpression" || e.operator !== "=" || !isId(e.left, name) || mentions(e.right, name) || !place.some((x) => inFunction(x, name))) return true;
+        place[at] = t.variableDeclaration("let", [t.variableDeclarator(e.left, e.right)]);
+        return false;
+      });
+    }
+    for (let i = list.length - 1; i >= 0; i--) if (list[i].type === "VariableDeclaration" && !list[i].declarations.length) list.splice(i, 1);
+  });
 }

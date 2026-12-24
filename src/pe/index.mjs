@@ -9,6 +9,7 @@ import { findLoops } from "./find.mjs";
 import { Lifter } from "./lift.mjs";
 import { PeError } from "./eval.mjs";
 import { findEntries, entryProgram, rebuild } from "./entries.mjs";
+import { findSteps, declareSteps } from "./steps.mjs";
 import { polish, polishFunction } from "./polish.mjs";
 import { StructureError } from "../vm/structure.mjs";
 
@@ -82,12 +83,14 @@ export function devirtualizeStackVm(code, { deadline = Date.now() + 30_000, debu
   if (!hit) return { code, notes: [], stats: { ok: false } };
   const split = findEntries(hit.ast);
   if (split) return byFunction(code, split, hit.sites, { deadline, debug });
+  const steps = findSteps(hit.ast);
   let failure = null, small = null;
   for (const site of hit.sites.slice(0, 3)) {
     try {
-      const lifter = new Lifter(hit.ast, site, { deadline });
+      const lifter = new Lifter(steps?.ast ?? hit.ast, site, { deadline, steps: steps?.list });
       const fns = lifter.program();
-      const body = polish(fns);
+      const names = steps ? steps.list.flatMap((s) => s.name ?? []) : [];
+      const body = steps ? declareSteps(polish(fns, names), steps.list) : polish(fns);
       const out = babelGenerate(t.program(body), { comments: false, jsescOption: { minimal: true } }).code;
       const doubtful = lifter.states < SMALLEST;
       const result = {

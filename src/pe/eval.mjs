@@ -67,6 +67,10 @@ export class Evaluator {
     this.order = new WeakMap(); // object -> allocation number
     this.count = 0;
     this.reports = new WeakSet(); // errors the runtime made on purpose
+    // finding the words for an error can take longer than everything else, and
+    // most are never needed: these were made without
+    this.vague = new WeakSet();
+    this.exact = false;
     this.lifting = false;
     this.haltLoop = null;
     this.ancestors = new Map(); // statement around the loop -> resumption
@@ -487,7 +491,21 @@ export class Evaluator {
       }
       case "BlockStatement": return this.block(node.body, scope, node);
       case "ReturnStatement": { const e = node.argument ? this.expr(node.argument, scope) : null; return (env) => new Ret(e ? e(env) : undefined); }
-      case "ThrowStatement": { const e = this.expr(node.argument, scope); return (env) => { throw new GuestThrow(e(env)); }; }
+      case "ThrowStatement": {
+        const e = this.expr(node.argument, scope);
+        const call = node.argument.type === "CallExpression" && node.argument.callee.type === "Identifier" && this.expr(node.argument.callee, scope);
+        return (env) => {
+          if (call && I.lifting && !I.exact) {
+            const name = errorMaker(I.meta.get(call(env))?.node);
+            if (name && I.host.has(name)) {
+              const error = I.construct(I.host.global[name], ["?"]);
+              I.vague.add(error);
+              throw new GuestThrow(error);
+            }
+          }
+          throw new GuestThrow(e(env));
+        };
+      }
       case "BreakStatement": { const j = node.label ? new Jump("break", node.label.name) : BREAK; return () => j; }
       case "ContinueStatement": { const j = node.label ? new Jump("continue", node.label.name) : CONTINUE; return () => j; }
       case "IfStatement": {
@@ -532,7 +550,14 @@ export class Evaluator {
         const isIn = node.type === "ForInStatement";
         return (env) => {
           const o = obj(env);
-          if (o instanceof Sym) throw new PeError("the runtime loops over a program value");
+          if (o instanceof Sym) {
+            // `for (k in o) keys.push(k)`: the keys, as one value
+            const list = isIn && keyList(node);
+            const to = list && this.variable(list, scope);
+            if (!to || !Array.isArray(to.get(env)) || to.get(env).length) throw new PeError("the runtime loops over a program value");
+            to.set(env, I.hooks.emit("forin", { src: o, list: true }));
+            return;
+          }
           const list = [];
           if (isIn) { for (const k in o) list.push(k); } else if (o === null || o === undefined || typeof o[Symbol.iterator] !== "function") throw new GuestThrow(new TypeError("not iterable"));
           else list.push(...o);
@@ -616,7 +641,7 @@ export class Evaluator {
       let r;
       try {
         try {
-          if (I.trip === node) { I.trip = null; throw new GuestThrow(I.tripped); }
+          if (I.trip === node) { I.trip = null; I.sprung = true; throw new GuestThrow(I.tripped); }
           r = b(env);
         } catch (e) {
           const g = real(e);
@@ -785,6 +810,16 @@ export class Evaluator {
         if (node.callee.type === "MemberExpression") {
           const o = this.expr(node.callee.object, scope), k = this.key(node.callee, scope);
           return (env) => { const obj = o(env), key = k(env); return I.callMethod(obj, key, args(env)); };
+        }
+        const keys = !node.arguments.length && keyGenerator(node.callee);
+        if (keys) {
+          const o = this.expr(keys, scope);
+          return (env) => {
+            const v = o(env), list = [];
+            if (v instanceof Sym) return I.hooks.emit("forin", { src: v, list: true });
+            for (const k in v) list.push(k);
+            return I.alloc(list);
+          };
         }
         const c = this.expr(node.callee, scope);
         return (env) => { const f = c(env); return I.call(f, undefined, args(env)); };
@@ -994,4 +1029,44 @@ function isPure(n) {
     case "UnaryExpression": return n.operator !== "delete" && isPure(n.argument);
     default: return false;
   }
+}
+
+const single = (n) => (n.type === "BlockStatement" ? (n.body.length === 1 ? n.body[0] : null) : n);
+const loopName = (n) => (n.left.type === "VariableDeclaration" ? n.left.declarations[0].id : n.left).name;
+
+/** `for (k in o) list.push(k)` -> "list" */
+function keyList(loop) {
+  const e = single(loop.body)?.expression;
+  if (e?.type !== "CallExpression" || e.callee.type !== "MemberExpression" || e.arguments.length !== 1) return null;
+  const { object, property, computed } = e.callee;
+  const push = computed ? property.value === "push" : property.name === "push";
+  return push && object.type === "Identifier" && e.arguments[0].type === "Identifier" && e.arguments[0].name === loopName(loop) ? object.name : null;
+}
+
+/** `(function* () { for (k in o) yield k; })()` -> `o` */
+function keyGenerator(fn) {
+  if (fn.type !== "FunctionExpression" || !fn.generator || fn.params.length || fn.body.body.length !== 1) return null;
+  const loop = fn.body.body[0];
+  const e = loop.type === "ForInStatement" && single(loop.body)?.expression;
+  return e && e.type === "YieldExpression" && !e.delegate && e.argument?.type === "Identifier" && e.argument.name === loopName(loop) && loop.right.type === "Identifier" && loop.right.name !== e.argument.name ? loop.right : null;
+}
+
+/** a function that only words an error, `(…) => { …; return new TypeError(…); }` -> "TypeError" */
+function errorMaker(node) {
+  if (!node || node.async || node.generator) return null;
+  if (node.errorName !== undefined) return node.errorName;
+  let made = node.body;
+  if (made.type === "BlockStatement") {
+    let returns = 0;
+    const count = (n) => {
+      if (n.type === "ReturnStatement") returns++;
+      if (/Function|ThrowStatement|ObjectMethod|Class/.test(n.type)) { if (n.type === "ThrowStatement") returns = 9; return; }
+      for (const k in n) for (const c of Array.isArray(n[k]) ? n[k] : [n[k]]) if (c && typeof c.type === "string") count(c);
+    };
+    count(made);
+    const last = made.body.at(-1);
+    made = returns === 1 && last?.type === "ReturnStatement" ? last.argument : null;
+  }
+  const ok = made?.type === "NewExpression" && made.callee.type === "Identifier" && /^(Type|Range|Reference|Syntax)?Error$/.test(made.callee.name);
+  return (node.errorName = ok ? made.callee.name : null);
 }

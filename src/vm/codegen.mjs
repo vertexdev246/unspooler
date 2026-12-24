@@ -97,7 +97,7 @@ export class CodeGen {
           t.variableDeclaration("var", [t.variableDeclarator(k, t.arrayExpression([]))]),
           t.forInStatement(t.variableDeclaration("var", [t.variableDeclarator(p)]), o,
             t.expressionStatement(t.callExpression(t.memberExpression(k, t.identifier("push")), [p]))),
-          t.returnStatement(t.objectExpression([t.objectProperty(t.identifier("k"), k), t.objectProperty(t.identifier("i"), t.numericLiteral(0))])),
+          t.returnStatement(e.list ? k : t.objectExpression([t.objectProperty(t.identifier("k"), k), t.objectProperty(t.identifier("i"), t.numericLiteral(0))])),
         ]);
         return t.callExpression(t.functionExpression(null, [o], body), [x(e.src)]);
       }

@@ -30,6 +30,127 @@ function lists(n, f) {
   if (n.type === "SwitchCase") f(n.consequent);
 }
 
+const isNumber = (n, value) => n?.type === "NumericLiteral" && n.value === value;
+const loopOf = (s) => (s?.type === "LabeledStatement" ? s.body : s);
+/** `if (T) break;` -> T */
+function exitTest(s) {
+  const out = s?.type === "IfStatement" && !s.alternate && (s.consequent.type === "BlockStatement" ? s.consequent.body : [s.consequent]);
+  return out && out.length === 1 && out[0].type === "BreakStatement" && !out[0].label ? s.test : null;
+}
+
+/** the call that lists what `for (k in o)` visits -> `o` */
+function keysOf(n) {
+  if (n?.type !== "CallExpression" || n.arguments.length !== 1 || n.callee.type !== "FunctionExpression") return null;
+  const b = n.callee.body.body;
+  return b.length === 3 && b[1].type === "ForInStatement" && b[2].type === "ReturnStatement" && isId(b[2].argument, "k") ? n.arguments[0] : null;
+}
+
+const countIn = (n, name) => { let c = 0; walk(n, (x) => { if (isId(x, name)) c++; }); return c; };
+
+/** replace `loop`, whose variable is `name`, and let go of the names only the protocol used */
+function finish(ctx, list, at, { source, name, body, dead }) {
+  const { root, declared, count, gone } = ctx;
+  const loop = loopOf(list[at]);
+  // `for (var a of …) { b = a; … }`
+  const copy = assigned(body[0]);
+  if (copy?.name && isId(copy.value, name) && count(name) === 2 && !copy.declares) { dead.push(name); name = copy.name; body = body.slice(1); }
+  const own = declared.has(name) && !outside(root, loop, name, declared.get(name));
+  if (own) gone.add(name);
+  for (const x of dead) gone.add(x);
+  // functions made in the loop each see their own round's value
+  let shared = false;
+  walk(loop, (n) => { if (t.isFunction(n) && countIn(n, name)) shared = true; });
+  const left = own ? t.variableDeclaration(shared ? "let" : "var", [t.variableDeclarator(t.identifier(name))]) : t.identifier(name);
+  const keys = keysOf(source);
+  const made = keys ? t.forInStatement(left, keys, t.blockStatement(body)) : t.forOfStatement(left, source, t.blockStatement(body));
+  if (list[at].type === "LabeledStatement") list[at].body = made; else list[at] = made;
+}
+
+/** nothing between the set-up and the loop can tell that the set-up moved */
+const quiet = (stmts) => stmts.every((s) => { const a = assigned(s); return a?.name && !/Call|New|Await|Assignment|Update/.test(kinds(a.value)); });
+
+/** the protocol as the language defines it: `for (;;) { r = it.next(); if (r.done) break; x = r.value; … }` */
+function plainIteration(ctx, list, i) {
+  const { count } = ctx;
+  const it = assigned(list[i]);
+  const source = it?.name && iterated(it.value);
+  if (!source) return;
+  const at = list.findIndex((s, j) => j > i && loopOf(s).type === "ForStatement");
+  if (at < 0) return;
+  const between = list.slice(i + 1, at);
+  const nextAt = between.findIndex((s) => { const a = assigned(s); return a?.name && field(a.value, "next") && isId(a.value.object, it.name); });
+  const next = nextAt < 0 ? null : assigned(between[nextAt]);
+  if (!quiet(between)) return;
+  const loop = loopOf(list[at]);
+  if (loop.init || loop.test || loop.update || loop.body.type !== "BlockStatement") return;
+  const body = loop.body.body;
+  const step = assigned(body[0]);
+  const c = step?.value;
+  if (!step?.name || c.type !== "CallExpression" || c.callee.type !== "MemberExpression") return;
+  const viaCall = next && field(c.callee, "call") && isId(c.callee.object, next.name) && c.arguments.length === 1 && isId(c.arguments[0], it.name);
+  if (!viaCall && !isId(nextOf(c), it.name)) return;
+  const test = exitTest(body[1]);
+  if (!field(test, "done") || !isId(test.object, step.name)) return;
+  const x = assigned(body[2]);
+  if (!x?.name || x.declares || !isValue(x.value, step.name) || count(step.name) !== 3 || (next && count(next.name) !== (viaCall ? 2 : 1))) return;
+  // leaving early: `c = it.return; if (c != null) c.call(it);`
+  const closing = [];
+  lists(loop, (l) => l.forEach((s, j) => {
+    const a = assigned(s), g = l[j + 1];
+    if (!a?.name || !field(a.value, "return") || !isId(a.value.object, it.name) || g?.type !== "IfStatement" || g.alternate) return;
+    const inner = g.consequent.type === "BlockStatement" ? g.consequent.body : [g.consequent];
+    const call = inner.length === 1 && inner[0].type === "ExpressionStatement" && inner[0].expression;
+    if (!(g.test.type === "BinaryExpression" && g.test.operator === "!=" && isId(g.test.left, a.name) && g.test.right.type === "NullLiteral")) return;
+    if (!call || call.type !== "CallExpression" || !field(call.callee, "call") || !isId(call.callee.object, a.name) || !isId(call.arguments[0], it.name)) return;
+    closing.push({ l, s, name: a.name });
+  }));
+  if (count(it.name) !== 2 + (next ? 1 : 0) + 2 * closing.length) return;
+  for (const { l, s } of closing) l.splice(l.indexOf(s), 2);
+  const dead = [it.name, step.name, ...(next ? [next.name] : []), ...closing.map((q) => q.name)];
+  finish(ctx, list, at, { source, name: x.name, body: body.slice(3), dead });
+  if (next) list.splice(i + 1 + nextAt, 1);
+  list.splice(i, 1);
+}
+
+/** a list of keys with a position: `for (;;) { if (r.at >= r.keys.length) break; x = r.keys[r.at++]; … }`, one operation at a time */
+function keyRecord(ctx, list, i) {
+  const { count } = ctx;
+  const rec = assigned(list[i]);
+  const props = rec?.name && rec.value.type === "ObjectExpression" && rec.value.properties;
+  if (!props || props.length !== 2 || !props.every((p) => p.type === "ObjectProperty" && isId(p.key))) return;
+  const kList = props.find((p) => keysOf(p.value)), kAt = props.find((p) => isNumber(p.value, 0));
+  if (!kList || !kAt) return;
+  const loop = loopOf(list[i + 1]);
+  if (loop?.type !== "ForStatement" || loop.init || loop.test || loop.update || loop.body.type !== "BlockStatement") return;
+  let body = loop.body.body;
+  const dead = [rec.name];
+  // the record may be copied at the start of a round and back at the end
+  let name = rec.name;
+  let uses = 1;
+  const copy = assigned(body[0]), back = assigned(body.at(-1));
+  if (copy?.name && isId(copy.value, rec.name)) {
+    if (!(back?.name === rec.name && isId(back.value, copy.name)) || count(rec.name) !== 3 || jumps(loop.body)) return;
+    name = copy.name;
+    uses = 2;
+    dead.push(name);
+    body = body.slice(1, -1);
+  }
+  const of = (n, k) => field(n, k.key.name) && isId(n.object, name);
+  const test = exitTest(body[0]);
+  if (!(test?.type === "BinaryExpression" && test.operator === ">=" && of(test.left, kAt) && field(test.right, "length") && of(test.right.object, kList))) return;
+  const [keys, pos, move, x] = body.slice(1, 5).map(assigned);
+  if (!keys?.name || !of(keys.value, kList) || !pos?.name || !of(pos.value, kAt) || !x?.name || x.declares) return;
+  const number = (n) => (n?.type === "UnaryExpression" && n.operator === "+" ? n.argument : n);
+  if (!of(move?.target, kAt) || !(move.value.type === "BinaryExpression" && move.value.operator === "+" && isId(number(move.value.left), pos.name) && isNumber(move.value.right, 1))) return;
+  if (!(x.value.type === "MemberExpression" && x.value.computed && isId(x.value.object, keys.name) && isId(number(x.value.property), pos.name))) return;
+  if (count(keys.name) !== 2 || count(pos.name) !== 3 || count(name) !== uses + 5) return;
+  finish(ctx, list, i + 1, { source: kList.value, name: x.name, body: body.slice(5), dead: [...dead, keys.name, pos.name] });
+  list.splice(i, 1);
+}
+
+/** does `continue` appear in here? */
+function jumps(n) { return /ContinueStatement/.test(kinds(n)); }
+
 export function restoreForOf(root) {
   const uses = new Map();
   walk(root, (n) => { if (isId(n)) uses.set(n.name, (uses.get(n.name) ?? 0) + 1); });
@@ -40,7 +161,10 @@ export function restoreForOf(root) {
   const gone = new Set();
 
   lists(root, (list) => {
+    const ctx = { root, declared, count, gone };
     for (let i = 0; i + 1 < list.length; i++) {
+      plainIteration(ctx, list, i);
+      keyRecord(ctx, list, i);
       const it = assigned(list[i]);
       const source = it?.name && iterated(it.value);
       if (!source) continue;
@@ -72,7 +196,10 @@ export function restoreForOf(root) {
       const own = w.declares || declared.has(w.name) && !outside(root, loop, w.name, declared.get(w.name));
       if (own) gone.add(w.name);
       for (const x of [it, step, rec, n]) gone.add(x.name);
-      const left = own ? t.variableDeclaration("var", [t.variableDeclarator(t.identifier(w.name))]) : t.identifier(w.name);
+      // functions made in the loop each see their own round's value
+  let shared = false;
+  walk(loop, (n) => { if (t.isFunction(n) && countIn(n, name)) shared = true; });
+  const left = own ? t.variableDeclaration(shared ? "let" : "var", [t.variableDeclarator(t.identifier(w.name))]) : t.identifier(w.name);
       const made = t.forOfStatement(left, source, t.blockStatement(body.slice(from + 4)));
       if (list[at].type === "LabeledStatement") list[at].body = made; else list[at] = made;
       list.splice(i, 3);

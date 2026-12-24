@@ -43,7 +43,7 @@ function globals(fns) {
  * Names a compiler looks up globally by mistake: only ever set to `undefined`
  * or to themselves, they read as `undefined`.
  */
-function emptyGlobals(fns) {
+function emptyGlobals(fns, reserved) {
   const defs = new Map(), values = new Map();
   sets(fns, (s) => { if (!defs.has(s.dst)) defs.set(s.dst, []); defs.get(s.dst).push(s.val); });
   for (const fn of fns) for (const b of fn.cfg.blocks.values()) for (const s of b.stmts) if (s.t === "setGlobal") {
@@ -60,7 +60,7 @@ function emptyGlobals(fns) {
     seen.add(e.v);
     return defs.get(e.v).every((d) => empty(name, d, seen));
   };
-  const names = new Set([...values].filter(([n, list]) => !(n in globalThis) && list.every((e) => empty(n, e))).map(([n]) => n));
+  const names = new Set([...values].filter(([n, list]) => !(n in globalThis) && !reserved.includes(n) && list.every((e) => empty(n, e))).map(([n]) => n));
   if (!names.size) return false;
   const go = (e) => (!(e instanceof Sym) ? e : e.k === "glob" && names.has(e.name) ? undefined : mapChildren(e, go));
   each(fns, go);
@@ -90,6 +90,62 @@ function deadStores(fns) {
     }
   }
   return changed;
+}
+
+/** `v = []; v[v.length] = x; …` -> `v = [x, …]` */
+function arrays(fns) {
+  let changed = false;
+  for (const fn of fns) for (const b of fn.cfg.blocks.values()) {
+    for (let i = 0; i + 1 < b.stmts.length; i++) {
+      const s = b.stmts[i];
+      if (s.t !== "set" || s.dst.captured || s.val?.k !== "arr") continue;
+      for (;;) {
+        const n = b.stmts[i + 1];
+        if (n?.t !== "setProp" || !isVar(n.obj, s.dst) || n.key?.k !== "member" || n.key.key !== "length" || !isVar(n.key.obj, s.dst) || mentions(n.val, s.dst)) break;
+        s.val = sym("arr", { elems: [...s.val.elems, n.val] });
+        b.stmts.splice(i + 1, 1);
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+/**
+ * The step to the next element, `r = next.call(it); if (r.done) …; x = r.value`,
+ * is repeated wherever the source said `continue`: one copy is enough, and
+ * makes the loop look like one.
+ */
+function mergeSteps(fns) {
+  for (const fn of fns) {
+    const { blocks } = fn.cfg;
+    const found = new Map();
+    const same2 = (a, b) => a === b || (() => {
+      const [x, y] = [blocks.get(a), blocks.get(b)];
+      return x.term.t === "ret" && y.term.t === "ret" && !x.stmts.length && !y.stmts.length && same(x.term.val, y.term.val);
+    })();
+    for (const b of blocks.values()) {
+      const s = b.stmts.at(-1);
+      const step = s?.t === "set" && !s.dst.captured && s.val;
+      if (!step || (step.k !== "call" && step.k !== "mcall") || !isVar(step.thisv) || step.args?.length !== 0 || (step.k === "call" ? !isVar(step.fn) : step.key !== "next")) continue;
+      const { t: kind, c, yes, no } = b.term;
+      if (kind !== "if" || c?.k !== "member" || c.key !== "done" || !isVar(c.obj, s.dst)) continue;
+      const take = blocks.get(no);
+      const [first, ...more] = take.stmts;
+      if (more.length || take.term.t !== "goto" || first?.t !== "set" || first.val?.k !== "member" || first.val.key !== "value" || !isVar(first.val.obj, s.dst)) continue;
+      const it = step.thisv.v;
+      if (!found.has(it)) found.set(it, []);
+      found.get(it).push({ b, s, yes, no, x: first.dst, to: take.term.to });
+    }
+    for (const list of found.values()) {
+      const [one, ...others] = list;
+      if (!others.length || !others.every((o) => o.x === one.x && o.to === one.to && same(o.s.val, one.s.val) && same2(o.yes, one.yes) && o.b.stack.map((f) => f.id).join() === one.b.stack.map((f) => f.id).join())) continue;
+      const head = { id: Math.max(...blocks.keys()) + 1, stmts: [one.s], term: one.b.term, stack: one.b.stack };
+      blocks.set(head.id, head);
+      for (const { b } of list) { b.stmts.pop(); b.term = { t: "goto", to: head.id }; }
+    }
+    opt.simplifyCfg(fn.cfg);
+  }
 }
 
 /** blocks that run once, before anything else in their function */
@@ -250,14 +306,16 @@ export function polishFunction(fns, reserved = []) {
     markStable(fns);
     optimise(fns);
     let changed = globals(fns);
-    changed = emptyGlobals(fns) || changed;
+    changed = emptyGlobals(fns, reserved) || changed;
     changed = deadStores(fns) || changed;
+    changed = arrays(fns) || changed;
     changed = mergeParameters(fns) || changed;
     changed = numbers(fns) || changed;
     changed = sinkTails(fns) || changed;
     changed = markStable(fns) || changed;
     if (!changed) break;
   }
+  mergeSteps(fns);
   separateHandlers(fns);
   const names = new Set(["undefined", "arguments", "Object", "NaN", "Infinity", ...reserved]);
   each(fns, (e) => { walk(e, (n) => { if (n.k === "glob") names.add(n.name); }); return e; });
@@ -266,8 +324,8 @@ export function polishFunction(fns, reserved = []) {
   return { params, body: restyle(tidy(body)) };
 }
 
-export function polish(fns) {
-  const { body } = polishFunction(fns);
+export function polish(fns, reserved = []) {
+  const { body } = polishFunction(fns, reserved);
   const returns = body.some(hasReturn);
   return returns ? [t.expressionStatement(t.callExpression(t.functionExpression(null, [], t.blockStatement(body)), []))] : body;
 }

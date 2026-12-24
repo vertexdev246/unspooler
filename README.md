@@ -40,7 +40,8 @@ Techniques are chosen from structure and behaviour, not from the obfuscator's na
 | Run-time unpacking | Anything that ends in `eval`, `Function`, `.constructor` or a timer string: packers, JSFuck-style alphabets, emoji / kaomoji encoders, home-made ciphers. The payload is captured in the sandbox. |
 | String decoders | Side-effect-free functions called with constant arguments, found by dataflow, evaluated in the sandbox and inlined. |
 | Simplification | Constant folding (charcode, base64, XOR …), proxy wrappers and storage objects, opaque predicates, dead code, switch-based flattening, debugger traps, escaped literals. |
-| VM / bytecode | [js-confuser-vm](https://github.com/MichaelXF/js-confuser-vm) bytecode is lifted back to JavaScript, with a disassembly view (`src/vm/`). So are stack VMs that keep variables in scope objects, whatever their opcode numbers and names (`src/scopevm/`); classes and generators in those are not supported yet. |
+| VM / bytecode | [js-confuser-vm](https://github.com/MichaelXF/js-confuser-vm) bytecode is lifted back to JavaScript, with a disassembly view (`src/vm/`). So are stack VMs that keep variables in scope objects, whatever their opcode numbers and names (`src/scopevm/`); classes and generators in those are not supported yet. Any other interpreter with an operand stack is specialized to its bytecode (`src/pe/`): the runtime is evaluated with the program's values left open, and what remains is the program. Generators, classes, spread, destructuring and some async runtimes are not supported there yet; such files are left as they are. |
+| Function wrappers | Programs cut into small arrow functions, state machines and computed constants are put back together by evaluating whatever does not depend on the program's input (`src/unspool/unwrap.mjs`). |
 
 Generic rewrites are compared against the original in the sandbox (same observable
 calls) when the program runs there to completion; a rewrite that changes behaviour is
@@ -56,6 +57,9 @@ On top of the generic techniques there are exact reversal passes for known tools
 | **JS-Confuser** | Low / Medium / High presets — string encoding & concealing, control-flow flattening, opaque predicates, dispatcher, global/variable masking, pack, and more. |
 | **javascript-obfuscator** (obfuscator.io) | Default → High — string array (rotation / base64 / RC4 / wrappers), control-flow switch flattening, dead-code, number & string transforms, self-defending. |
 | **Sojson / jsjiami** | V4 – V7 — character-code payload (V4), rotated RC4 / base64 string tables (V5 – V7), control-flow storage, dead branches, self-defence and version checks. See [editions](#sojson--jsjiami-editions). |
+| **AfterPack** | light – extreme (its minify tier only minifies) — function wrappers, state machines, string decoders. |
+| **estrogen**, **Ruam**, **jscvm** | Bytecode, at every tier, through the generic stack-VM lifter above. |
+| **webfuscator** | All settings — string tables, encoded strings, self-defence. |
 | **JSDefender** | Self-defending eval layers decrypted, constant/JSFuck helpers folded, switch-in-a-loop state machines rebuilt. |
 | **Dean Edwards' packer**, **JSFuck**, **jjencode / aaencode** | Decoded statically. |
 | **jfogs**, **gnirts**, **js-virtualizer** | Decoded / lifted where the shape is proven. |
@@ -110,7 +114,7 @@ heavy AST work never blocks the page.
 ```
 web/worker-entry.js ──▶ src/unspool/engine.mjs ──▶ sandbox, generic techniques
                                              ├─▶ src/deobf.mjs (+ detect, cff, obfio, jsdefender, …)
-                                             └─▶ src/vm/, src/scopevm/ (bytecode devirtualizers)
+                                             └─▶ src/vm/, src/scopevm/, src/pe/ (bytecode devirtualizers)
                     ──▶ src/binary/ (.jsc, .asar)
 web/main.js         ──▶ CodeMirror editors, worker wiring
 build.mjs           ──▶ esbuild → dist/  (static, deployable anywhere)

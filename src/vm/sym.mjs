@@ -71,7 +71,7 @@ export function mapChildren(e, f) {
     }
     case "arr": return sym("arr", { elems: e.elems.map(f) });
     case "obj": return sym("obj", { entries: e.entries.map(([k, v]) => [f(k), f(v)]) });
-    case "forin": return sym("forin", { src: f(e.src) });
+    case "forin": return sym("forin", { src: f(e.src), ...(e.list && { list: true }) });
     default: return e;
   }
 }
