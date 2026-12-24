@@ -40,7 +40,7 @@ Techniques are chosen from structure and behaviour, not from the obfuscator's na
 | Run-time unpacking | Anything that ends in `eval`, `Function`, `.constructor` or a timer string: packers, JSFuck-style alphabets, emoji / kaomoji encoders, home-made ciphers. The payload is captured in the sandbox. |
 | String decoders | Side-effect-free functions called with constant arguments, found by dataflow, evaluated in the sandbox and inlined. |
 | Simplification | Constant folding (charcode, base64, XOR …), proxy wrappers and storage objects, opaque predicates, dead code, switch-based flattening, debugger traps, escaped literals. |
-| VM / bytecode | [js-confuser-vm](https://github.com/MichaelXF/js-confuser-vm) bytecode is lifted back to JavaScript, with a disassembly view (`src/vm/`). |
+| VM / bytecode | [js-confuser-vm](https://github.com/MichaelXF/js-confuser-vm) bytecode is lifted back to JavaScript, with a disassembly view (`src/vm/`). So are stack VMs that keep variables in scope objects, whatever their opcode numbers and names (`src/scopevm/`); classes and generators in those are not supported yet. |
 
 Generic rewrites are compared against the original in the sandbox (same observable
 calls) when the program runs there to completion; a rewrite that changes behaviour is
@@ -110,7 +110,7 @@ heavy AST work never blocks the page.
 ```
 web/worker-entry.js ──▶ src/unspool/engine.mjs ──▶ sandbox, generic techniques
                                              ├─▶ src/deobf.mjs (+ detect, cff, obfio, jsdefender, …)
-                                             └─▶ src/vm/ (bytecode devirtualizer)
+                                             └─▶ src/vm/, src/scopevm/ (bytecode devirtualizers)
                     ──▶ src/binary/ (.jsc, .asar)
 web/main.js         ──▶ CodeMirror editors, worker wiring
 build.mjs           ──▶ esbuild → dist/  (static, deployable anywhere)

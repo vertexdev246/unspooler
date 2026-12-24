@@ -4,7 +4,8 @@
  *
  * kinds: reg{i} glob{name} up{i} hdr{i} bin{op,a,b} un{op,a} member{obj,key}
  *        call{fn,thisv,args|spread} new{fn,args|spread} arr{elems} obj{entries}
- *        fn{info} forin{src} delete{obj,key} exc{}
+ *        fn{info} forin{src} delete{obj,key} exc{} regex{source,flags}
+ *        spread{a} await{a} assign{v,val}
  */
 export class Sym {
   constructor(k, props) {
@@ -32,7 +33,8 @@ export function children(e) {
   switch (e.k) {
     case "bin": case "logic": return [e.a, e.b];
     case "sel": return [e.c, e.a, e.b];
-    case "un": return [e.a];
+    case "un": case "spread": case "await": return [e.a];
+    case "assign": return [e.val];
     case "member": case "delete": return [e.obj, e.key];
     case "call": return e.spread !== undefined ? [e.thisv, e.fn, e.spread] : [e.thisv, e.fn, ...e.args];
     case "mcall": return e.spread !== undefined ? [e.thisv, e.key, e.spread] : [e.thisv, e.key, ...e.args];
@@ -51,6 +53,8 @@ export function mapChildren(e, f) {
     case "logic": return sym("logic", { op: e.op, a: f(e.a), b: f(e.b) });
     case "sel": return sym("sel", { c: f(e.c), a: f(e.a), b: f(e.b) });
     case "un": return sym("un", { op: e.op, a: f(e.a) });
+    case "spread": case "await": return sym(e.k, { a: f(e.a) });
+    case "assign": return sym("assign", { v: e.v, val: f(e.val) });
     case "member": return sym("member", { obj: f(e.obj), key: f(e.key) });
     case "delete": return sym("delete", { obj: f(e.obj), key: f(e.key) });
     case "call": case "mcall": {

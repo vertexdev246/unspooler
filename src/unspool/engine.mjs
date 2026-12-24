@@ -6,6 +6,7 @@
  */
 import { deobfuscate, renameCode, looksNatural, parse, generate } from "../deobf.mjs";
 import { detectObfuscator } from "../detect.mjs";
+import { devirtualizeScopeVm } from "../scopevm/index.mjs";
 import { unwrapEncoding } from "../extra/encodings.mjs";
 import { loadSandbox, sameBehaviour } from "./sandbox.mjs";
 import { unpackDynamic, execute, mayGenerateCode } from "./unpack.mjs";
@@ -14,6 +15,7 @@ import { foldConstants, inlineProxies, removeDeadBranches, unflattenSwitches, re
 
 // absent until / unless the VM devirtualizer is part of the build
 const vmModule = await import("../vm/index.mjs").catch(() => null);
+
 
 export const LIMITS = { iterations: 40, inputBytes: 20 * 1024 * 1024, outputBytes: 40 * 1024 * 1024, timeMs: 90_000, legacyRuns: 3 };
 
@@ -61,6 +63,7 @@ export async function unspool(input, options = {}) {
   let stats = {};
   let disassembly = null;
   let vmFailure = null;
+  let scopeVmFailure = null;
   const QuickJS = await loadSandbox();
   const onStep = options.onStep || (() => {});
 
@@ -134,6 +137,24 @@ export async function unspool(input, options = {}) {
         }
       } catch (e) {
         errors.push(`vm: ${e.message}`);
+      }
+    }
+
+    if (ast) {
+      const r = devirtualizeScopeVm(code, { QuickJS });
+      if (r.stats.ok && accept(r.code)) {
+        record("Devirtualize bytecode", "vm", `a stack machine that runs ${r.stats.instructions} bytecode instructions was found; what each opcode does was read from its handler and the bytecode was lifted back to JavaScript`, code, r.code);
+        code = r.code;
+        disassembly ||= r.disassembly;
+        notes.push(...r.notes);
+        scopeVmFailure = null;
+        recovered = legacyDirty = true; // names are stored in the bytecode
+        continue;
+      }
+      // later iterations see a rewritten interpreter, so the first reason counts
+      if (r.notes.length && !r.stats.ok) {
+        scopeVmFailure ||= r.notes;
+        disassembly ||= r.disassembly || null;
       }
     }
 
@@ -262,6 +283,10 @@ export async function unspool(input, options = {}) {
   if (vmFailure && !steps.some((s) => s.technique !== "rename")) {
     residual.push("a virtual machine could not be lifted");
     notes.push(...vmFailure);
+  }
+  if (scopeVmFailure) {
+    residual.push("a virtual machine could not be lifted");
+    notes.push(...scopeVmFailure);
   }
   let trace = null;
   if (options.trace === true || (options.trace !== false && residual.length)) {

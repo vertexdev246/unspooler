@@ -102,7 +102,10 @@ const varsIn = (e, out = []) => {
   if (!(e instanceof Sym)) return out;
   if (e.k === "var") out.push(e.v);
   else if (e.k === "closure") out.push(...e.fn.captured);
-  else for (const c of children(e)) varsIn(c, out);
+  else {
+    if (e.k === "assign") out.push(e.v);
+    for (const c of children(e)) varsIn(c, out);
+  }
   return out;
 };
 
@@ -329,6 +332,7 @@ export function removeDead(fns) {
         if (s.t === "set") {
           if (!defs.has(s.dst)) defs.set(s.dst, []);
           defs.get(s.dst).push(s);
+          if (s.dst.keep) mark(sym("var", { v: s.dst }));
           if (!removable(s.val)) mark(s.val);
         } else for (const k of STMT_FIELDS) if (s[k] !== undefined) mark(s[k]);
       }

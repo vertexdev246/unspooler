@@ -58,6 +58,10 @@ export class CodeGen {
       case "logic": return t.logicalExpression(e.op, x(e.a), x(e.b));
       case "sel": return t.conditionalExpression(x(e.c), x(e.a), x(e.b));
       case "un": return t.unaryExpression(e.op, x(e.a));
+      case "await": return t.awaitExpression(x(e.a));
+      case "spread": return t.spreadElement(x(e.a));
+      case "assign": return t.assignmentExpression("=", this.target(e.v), x(e.val));
+      case "regex": return t.regExpLiteral(e.source, e.flags);
       case "member": return this.member(x(e.obj), e.key);
       case "delete": return t.unaryExpression("delete", this.member(x(e.obj), e.key));
       case "mcall": return t.callExpression(this.member(x(e.thisv), e.key), args(e));
@@ -156,7 +160,10 @@ export class CodeGen {
     const { params, body } = this.body(fn);
     this.catches = catches;
     fn.emitting = false;
-    return t.functionExpression(null, params, t.blockStatement(body));
+    const { arrow, async } = fn.info;
+    if (!arrow) return t.functionExpression(null, params, t.blockStatement(body), false, !!async);
+    const only = body.length === 1 && body[0].type === "ReturnStatement" ? body[0].argument : null;
+    return t.arrowFunctionExpression(params, only ?? t.blockStatement(body), !!async);
   }
 }
 
@@ -220,7 +227,7 @@ function declare(body, fn, gen) {
     const { left, right } = s.expression;
     pending.delete(v);
     if (right.type === "FunctionExpression" && v.defs === 1) {
-      body[i] = t.functionDeclaration(left, right.params, right.body);
+      body[i] = t.functionDeclaration(left, right.params, right.body, false, right.async);
     } else body[i] = t.variableDeclaration("var", [t.variableDeclarator(left, right)]);
   }
   if (pending.size) {
