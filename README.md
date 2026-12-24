@@ -49,6 +49,16 @@ npm install
 npm run dev      # builds + serves http://127.0.0.1:8788 (sourcemaps, unminified)
 ```
 
+## Test
+
+```bash
+npm test         # Node 22 or newer; runs every test/**/*.test.mjs
+```
+
+Each program in `web/samples.js` has its expected output in
+`test/samples/<key>.expected.js`. When a change improves an output, update that file.
+CI runs the tests and the build on every pull request.
+
 ## Build
 
 ```bash
