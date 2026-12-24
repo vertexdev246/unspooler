@@ -1,4 +1,9 @@
-# Unspooler
+<h1 align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/hero-still.svg">
+    <img src="docs/images/hero.svg" alt="Unspooler: obfuscated JavaScript in, readable code out" width="100%">
+  </picture>
+</h1>
 
 **Unspooler** unwinds obfuscated JavaScript back into something you can read. Paste
 obfuscated code in, get clean, formatted source out — it runs **entirely in your
@@ -7,7 +12,16 @@ it runs only inside an isolated interpreter (see [Safety](#safety)).
 
 > Live: **https://unspooler.pages.dev** · Deployed as a static site on Cloudflare Pages.
 
-<p align="center"><em>Obfuscated in, readable out — no server, no upload.</em></p>
+<p align="center">
+  <a href="https://unspooler.pages.dev">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/app-dark.png">
+      <img src="docs/images/app-light.png" alt="Unspooler turning a wall of JS-Confuser output into 11 readable lines" width="100%">
+    </picture>
+  </a>
+  <br>
+  <em>Obfuscated in, readable out — no server, no upload.</em>
+</p>
 
 ---
 
