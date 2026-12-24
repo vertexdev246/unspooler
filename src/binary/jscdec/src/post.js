@@ -521,8 +521,14 @@ function copyUpdate(list, upd, label, nested = false) {
   for (let i = 0; i < list.length; i++) {
     const s = list[i];
     if (s.t === 'continue' && (s.label ? s.label === label : !nested)) { list.splice(i, 0, ...structuredClone(upd)); i += upd.length; }
-    else if (s.t !== 'fndecl') for (const b of childBlocks(s)) copyUpdate(b, upd, label, nested || ['while', 'dowhile', 'for', 'forin'].includes(s.t));
+    else if (s.t !== 'fndecl') for (const b of childBlocks(s)) copyUpdate(b, upd, label, nested || LOOPS.includes(s.t));
   }
+}
+const LOOPS = ['while', 'dowhile', 'for', 'forin'];
+/** Whether something in the loop body `list` starts the next iteration early. */
+function continues(list, label, nested = false) {
+  return list.some(s => (s.t === 'continue' && (s.label ? s.label === label : !nested)) ||
+    (s.t !== 'fndecl' && childBlocks(s).some(b => continues(b, label, nested || LOOPS.includes(s.t)))));
 }
 function shapeLoops(list) {
   for (const s of list) for (const b of childBlocks(s)) shapeLoops(b);
@@ -630,7 +636,7 @@ function shapeLoops(list) {
       walkExpr(s.c, n => { if (n.k === 'id' && n.name === vname) condUses = true; });
       let usedAfter = false;
       for (let k = i + 1; k < list.length; k++) if (usesName(list[k], vname)) { usedAfter = true; break; }
-      if (isInc && condUses && !usedAfter) {
+      if (isInc && condUses && !usedAfter && !continues(s.body, s.label)) {
         s.body.pop();
         const forStmt = {
           t: 'for',

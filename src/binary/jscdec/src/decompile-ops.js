@@ -94,9 +94,22 @@ P.materialize = function (st, out) {
     st.acc = { e: E.id(n), used: false };
   }
 };
+/** `e`, or a variable for it when `e` creates an object that is used again: writing the literal twice would make two. */
+P.share = function (st, e, out, accUsed = this.live.acc[this.curI + 1]) {
+  if (!['obj', 'arr', 'fn', 'regexp'].includes(e.k)) return e;
+  const live = this.live.regs[this.curI + 1];
+  const regs = [...st.regs].filter(([r, x]) => x === e && live?.has(r));
+  if (!regs.length && !accUsed) return e;
+  const n = this.newVar();
+  out.push({ t: 'var', kind: 'const', name: n, e });
+  this.tempDefs.set(n, e);
+  for (const [r] of regs) st.regs.set(r, E.id(n));
+  return E.id(n);
+};
+P.flushValue = function (e, out) { if (hasEffect(e)) out.push({ t: 'expr', e }); };
 P.emitStore = function (st, out, target) {
   this.materialize(st, out);
-  const v = this.take(st);
+  let v = this.take(st);
   if (v.k === 'hole') return;
   const privateName = target.k === 'id' ? target.name : target.k === 'member' ? target.prop : null;
   if (typeof privateName === 'string' && privateName[0] === '#') {
@@ -108,9 +121,16 @@ P.emitStore = function (st, out, target) {
     return;
   }
   { const cls = this.classOf(v); if (cls && target.classBinding) { st.acc = { e: v, used: true }; return; } }
-  if (target.selfBinding) return;
+  if (target.selfBinding || (target.k === 'id' && target.name === 'this')) { if (target.name === 'this') { this.flushValue(v, out); st.acc = { e: target, used: true }; } return; }
   if (target.k === 'id' && target.computedField) { (this.fieldKeys = this.fieldKeys || []).push({ field: target.name, key: v, computed: true }); st.acc = { e: v, used: true }; return; }
   if (target.k === 'id' && typeof target.name === 'string' && target.name[0] === '.') return; // V8 internals (.home_object)
+  if (target.k === 'member' || target.k === 'index' || v.k !== 'fn') v = this.share(st, v, out, false);
+  if ((target.k === 'member' || target.k === 'index') && this.live.acc[this.curI + 1]) { // reading the property back could run a getter
+    v = this.pin(v, out);
+    st.acc = { e: v, used: true };
+    out.push({ t: 'expr', e: E.assign(target, v) });
+    return;
+  }
   // after a store the value IS the target; keeping the expression would evaluate it twice (++c)
   if (v.k !== 'lit' && v.k !== 'undef') st.acc = { e: target, used: true };
   if (v.k === 'fn' && v.info.name && !v.info.isClass && !v.info.selfName && /^(Normal|Async|Gen|AsyncGen)$/.test(v.info.kind) && target.k === 'id' && target.name === v.info.name) { out.push({ t: 'fndecl', info: v.info }); return; }
@@ -160,9 +180,9 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
     case 'Mov': {
       if (o[0] === -1) { st.ctxRegs.set(-7 - o[1], st.chain); return nextI; }
       const e = R(o[0]);
-      if (this.skipRegs && this.skipRegs.has(-7 - o[1])) return nextI;
+      if (this.skipRegs?.get(-7 - o[1])?.some(([a, b]) => ins.off >= a && ins.off <= b)) return nextI;
       if (e.chain) { st.regs.set(-7 - o[1], e); return nextI; }
-      if (o[1] > -7) return nextI;
+      if (o[1] > -7 && o[1] < 3) return nextI;
       this.setReg(st, o[1], e, out);
       return nextI;
     }
@@ -206,21 +226,21 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
       this.emitStore(st, out, E.prop(R(o[0]), this.keyOf(v)));
       return nextI;
     }
-    case 'SetKeyedProperty': { this.materialize(st, out); const v = this.live.acc[nextI] ? this.pin(this.take(st), out) : this.take(st); out.push({ t: 'expr', e: E.assign(E.at(R(o[0]), R(o[1])), v) }); st.acc = { e: v, used: true }; return nextI; }
+    case 'SetKeyedProperty': { this.materialize(st, out); const v0 = this.share(st, this.take(st), out), v = this.live.acc[nextI] ? this.pin(v0, out) : v0; out.push({ t: 'expr', e: E.assign(E.at(R(o[0]), R(o[1])), v) }); st.acc = { e: v, used: true }; return nextI; }
     case 'DefineNamedOwnProperty': case 'DefineKeyedOwnProperty': case 'DefineKeyedOwnPropertyInLiteral': {
       this.materialize(st, out);
       const v = this.pin(this.take(st), out);
       const target = RAW(o[0]);
       const key = n === 'DefineNamedOwnProperty' ? this.keyOf(this.poolv(o[1])) : null;
       const kexpr = key === null ? R(o[1]) : null;
-      this.defineProp(target, key, kexpr, v, out);
+      this.defineProp(target, key, kexpr, this.share(st, v, out), out);
       st.acc = { e: v, used: true };
       return nextI;
     }
     case 'StaInArrayLiteral': {
       this.materialize(st, out);
       const arr = RAW(o[0]), idx = R(o[1]);
-      const v = this.pin(this.take(st), out);
+      const v = this.pin(this.share(st, this.take(st), out), out);
       if (idx.arrayEnd) { if (arr.k === 'arr') arr.elems.push(v); else out.push({ t: 'expr', e: E.call(E.member(arr, 'push'), [v]) }); }
       else if (arr.k === 'arr' && idx.k === 'lit') { while (arr.elems.length < idx.v) arr.elems.push(null); arr.elems[idx.v] = v; }
       else out.push({ t: 'expr', e: E.assign(E.index(arr, idx), v) });
@@ -248,23 +268,8 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
     case 'ToString': { const a = this.take(st); put(E.tostr(a)); return nextI; }
     case 'ToObject': { const a = this.take(st); if (o[0] <= -7) this.setReg(st, o[0], a, out); st.acc = { e: a, used: true }; return nextI; }
     case 'GetSuperConstructor': {
-      if (this.insns[i + 1]?.name === 'ThrowIfNotSuperConstructor') {
-        let cIns = null, mIdx = -1;
-        for (let k = i + 1; k < Math.min(this.insns.length, i + 15); k++) {
-          if (/^Construct/.test(this.insns[k].name)) cIns = this.insns[k];
-          if (this.insns[k].name === 'Mov' && this.insns[k].ops[1] === 2) { mIdx = k; break; }
-        }
-        if (cIns && mIdx > i) {
-          for (let k = i + 1; this.insns[k] !== cIns; k++) if (this.insns[k].name === 'Mov') this.step(this.insns[k], k, end, st, out, loop); // arguments moved into place
-        let args = this.regList(st, cIns.ops[1], cIns.ops[2]);
-          if (cIns.name === 'ConstructWithSpread' && args.length) args[args.length - 1] = E.spread(args[args.length - 1]);
-          this.flush(st, out);
-          out.push({ t: 'expr', e: E.call(E.id('super'), args) });
-          st.acc = null;
-          return mIdx + 1;
-        }
-      }
-      put(E.id('super'));
+      if (this.insns[i + 1]?.name === 'ThrowIfNotSuperConstructor') { const at = this.superCall(i, end, st, out, loop); if (at !== null) return at; }
+      st.regs.set(-7 - o[0], E.id('super'));
       return nextI;
     }
 
@@ -282,7 +287,8 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
       let args = this.regList(st, o[1], o[2], out);
       if (n === 'ConstructWithSpread' && args.length) args[args.length - 1] = E.spread(args[args.length - 1]);
       this.flush(st, out);
-      put(E.new_(R(o[0]), args));
+      const ctor = R(o[0]);
+      put(ctor.k === 'id' && ctor.name === 'super' ? E.call(ctor, args) : E.new_(ctor, args));
       return nextI;
     }
     case 'CallRuntime': case 'CallRuntimeForPair': {
@@ -329,28 +335,17 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
       put(E.call(E.id('%Runtime' + o[0]), args));
       return nextI;
     }
-    case 'FindNonDefaultConstructorOrConstruct': {
-      let cIns = null, mIdx = -1;
-      for (let k = i + 1; k < Math.min(this.insns.length, i + 15); k++) {
-        if (/^Construct/.test(this.insns[k].name)) cIns = this.insns[k];
-        if (this.insns[k].name === 'Mov' && this.insns[k].ops[1] === 2) { mIdx = k; break; }
-      }
-      if (cIns && mIdx > i) {
-        for (let k = i + 1; this.insns[k] !== cIns; k++) if (this.insns[k].name === 'Mov') this.step(this.insns[k], k, end, st, out, loop); // arguments moved into place
-        let args = this.regList(st, cIns.ops[1], cIns.ops[2]);
-        if (cIns.name === 'ConstructWithSpread' && args.length) args[args.length - 1] = E.spread(args[args.length - 1]);
-        this.flush(st, out);
-        out.push({ t: 'expr', e: E.call(E.id('super'), args) });
-        st.acc = null;
-        return mIdx + 1;
-      }
-      return nextI;
-    }
+    case 'FindNonDefaultConstructorOrConstruct': { const at = this.superCall(i, end, st, out, loop); return at !== null ? at : nextI; }
     case 'ConstructForwardAllArgs': this.flush(st, out); out.push({ t: 'expr', e: E.call(E.id('super'), [E.spread(E.id('arguments'))]) }); st.acc = null; return nextI;
     case 'CallJSRuntime': {
       const args = this.regList(st, o[1], o[2], out);
       if (this.prog.retCode === 0xae && o[0] === 8) { // reflect_apply
         return this.finishCall(args[0], args[1], args[2].k === 'arr' ? args[2].elems : [E.spread(args[2])], false, st, out, nextI);
+      }
+      if (this.prog.retCode === 0xae && o[0] === 9) { // reflect_construct
+        const list = args[1].k === 'arr' ? args[1].elems : [E.spread(args[1])];
+        put(args[0].k === 'id' && args[0].name === 'super' ? E.call(args[0], list) : args[2] === undefined || sameExpr(args[0], args[2]) ? E.new_(args[0], list) : E.call(E.member(E.id('Reflect'), 'construct'), args));
+        return nextI;
       }
       put(E.call(E.id('%JSRuntime' + o[0]), args));
       return nextI;
@@ -510,6 +505,31 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
   return nextI;
 };
 
+/** `super(...)` in a derived constructor: from the lookup of the parent up to the store to `this`. */
+P.superCall = function (i, end, st, out, loop) {
+  const q = this.insns;
+  const viaReflect = (x) => x.name === 'CallJSRuntime' && x.ops[0] === 9 && this.prog.retCode === 0xae; // reflect_construct(parent, args, new.target)
+  let call = -1, store = -1;
+  for (let k = i + 1; k < Math.min(q.length, i + 24); k++) {
+    if (call < 0 && (/^Construct(WithSpread)?$/.test(q[k].name) || viaReflect(q[k]))) call = k;
+    if (call >= 0 && q[k].name === 'Mov' && q[k].ops[1] === 2) { store = k; break; }
+  }
+  if (store < 0) return null;
+  for (let k = i + 1; k < call; k++) if (q[k].name === 'Mov') this.step(q[k], k, end, st, out, loop); // arguments moved into place
+  this.curI = call;
+  let args;
+  if (viaReflect(q[call])) {
+    const list = this.regExpr(st, q[call].ops[1] - 1);
+    args = list.k === 'arr' ? list.elems : [E.spread(list)];
+  } else {
+    args = this.regList(st, q[call].ops[1], q[call].ops[2]);
+    if (q[call].name === 'ConstructWithSpread') args.push(E.spread(args.pop()));
+  }
+  this.flush(st, out);
+  out.push({ t: 'expr', e: E.call(E.id('super'), args) });
+  st.acc = null;
+  return store + 1;
+};
 P.defineProp = function (target, key, kexpr, v, out) {
   if (kexpr?.k === 'id' && kexpr.name === '.brand') return; // marks an object that has the class's private methods
   if (/^Class(MembersInit|StaticInit)$/.test(this.sfi.kind) && target.k === 'id' && target.name === 'this') {

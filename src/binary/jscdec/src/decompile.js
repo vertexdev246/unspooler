@@ -32,7 +32,8 @@ function hasEffect(e) {
     case 'member': return hasEffect(e.obj);
     case 'index': return hasEffect(e.obj) || hasEffect(e.key);
     case 'bin': case 'logic': return hasEffect(e.l) || hasEffect(e.r);
-    case 'un': case 'tonum': case 'tostr': case 'spread': return hasEffect(e.e);
+    case 'un': if (e.op === 'delete' || e.op === '++' || e.op === '--') return true; // falls through
+    case 'tonum': case 'tostr': case 'spread': return hasEffect(e.e);
     case 'cond': return hasEffect(e.c) || hasEffect(e.a) || hasEffect(e.b);
     case 'arr': return e.elems.some(hasEffect);
     case 'obj': return e.props.some(p => hasEffect(p.value) || (p.computed && hasEffect(p.key)));

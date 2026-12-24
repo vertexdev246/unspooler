@@ -8,6 +8,9 @@ const terminal = (arr) => { const l = arr[arr.length - 1]; return !!l && (l.t ==
 
 P.idxAt = function (off) { const i = this.at.get(off); return i === undefined ? this.insns.length : i; };
 P.constCond = function (e) {
+  if (e.k === 'undef') return false;
+  if (e.k === 'un' && e.op === '!') { const v = this.constCond(e.e); return v === undefined ? v : !v; }
+  if (e.k === 'bin' && e.l.k === 'undef' && e.r.k === 'undef') return e.op === '===' || e.op === '==' ? true : e.op === '!==' || e.op === '!=' ? false : undefined;
   if (e.k === 'lit') return !!e.v;
   if (e.k === 'bin' && e.l.k === 'lit' && e.r.k === 'lit') {
     const a = e.l.v, b = e.r.v;
@@ -138,9 +141,22 @@ P.doJump = function (ins, i, end, st, out, loop) {
       return i + 1;
     }
   }
-  if (t != null && t >= end) { out.push({ t: 'comment', text: 'jump -> ' + t }); return i + 1; }
+  if (t === ins.off + ins.len) return i + 1;
+  const tail = this.exitBlock(t);
+  if (tail !== null) { const s2 = this.clone(st); s2.acc = null; this.walk(t, tail, s2, out, loop); return i + 1; }
   out.push({ t: 'comment', text: 'goto ' + t });
   return i + 1;
+};
+/** End of the short piece of code at `off` that always returns or throws, so a jump there can repeat it; null if there is none. */
+P.exitBlock = function (off) {
+  let reach = off;
+  for (let k = this.at.get(off), n = 0; k !== undefined && k < this.insns.length && n < 40; k++, n++) {
+    const x = this.insns[k];
+    if (x.name === 'JumpLoop' || /Generator|^Switch/.test(x.name) || this.handlers.some(h => h.start === x.off)) return null;
+    if (this.isJumpIns(x)) reach = Math.max(reach, this.jt(x));
+    if (/^(Return|Throw|ReThrow)$/.test(x.name) && x.off + x.len > reach) return x.off + x.len;
+  }
+  return null;
 };
 P.realLoop = function (l) { while (l && l.isSwitch) l = l.parent; return l; };
 P.labelFor = function (l) { if (!l.label) l.label = 'L' + (this._lbl = (this._lbl || 0) + 1); return l.label; };
@@ -421,12 +437,19 @@ P.trySwitch = function (ins, i, Jexpr, st, out, loop, end) {
   const cases = [{ test: Jexpr.r, L: this.jt(ins) }];
   let j = i + 1;
   for (;;) {
-    const s2 = this.clone(st); s2.acc = null; const tmp = [];
-    let k = j;
     const isCaseTest = (x, jump) => x.name === prev.name && tags.has(x.ops[0]) && /^JumpIf(ToBoolean)?True(Constant)?$/.test(jump?.name);
-    while (this.insns[k] && k < j + 24 && !this.isJumpIns(this.insns[k]) && !isCaseTest(this.insns[k], this.insns[k + 1]) && !/^(Return|Throw|ReThrow|SuspendGenerator)$/.test(this.insns[k].name)) k = this.step(this.insns[k], k, end, s2, tmp, loop);
-    const b = this.insns[k], c = this.insns[k + 1];
-    if (!(k > j && b && c && isCaseTest(b, c))) break;
+    // the test may branch itself (`case a && b:`), as long as every branch ends at the comparison
+    let k = j, reach = 0;
+    for (; k < j + 60 && this.insns[k]; k++) {
+      const x = this.insns[k];
+      if (isCaseTest(x, this.insns[k + 1]) && reach <= x.off) break;
+      if (/^(JumpLoop|Return|Throw|ReThrow|SuspendGenerator|Switch\w*)$/.test(x.name)) { k = -1; break; }
+      if (this.isJumpIns(x)) reach = Math.max(reach, this.jt(x));
+    }
+    if (k <= j || !this.insns[k] || k >= j + 60) break;
+    const c = this.insns[k + 1];
+    const s2 = this.clone(st); s2.acc = null; const tmp = [];
+    this.walk(this.insns[j].off, this.insns[k].off, s2, tmp, loop);
     const test = s2.acc && foldTemps(s2.acc.e, tmp);
     if (!test) return null;
     cases.push({ test, L: this.jt(c) });
@@ -640,7 +663,7 @@ P.doForOf = function (h, st, out, loop) {
   let b = k + 3;
   if (this.insns[b] && this.insns[b].name === 'LdaFalse' && starReg(this.insns[b + 1]) !== null) b += 2;
   const itemReg = -7 - starReg(v2);
-  const itemRegs = new Set([itemReg]);
+  let itemRegs = new Set([itemReg]);
   if (this.insns[b]?.name === 'Mov' && -7 - this.insns[b].ops[0] === itemReg) {
     const r1 = -7 - this.insns[b].ops[1];
     itemRegs.add(r1);
@@ -652,6 +675,10 @@ P.doForOf = function (h, st, out, loop) {
   }
   const bodyStart = this.insns[b].off;
   const needed = new Set([...this.liveAt(bodyStart), ...this.liveOut(bodyStart, jl.off), ...this.liveAt(disp.cont)]);
+  // `for (x of y)` with an outer x: the variable keeps its last value
+  const outer = [...itemRegs].filter(r => this.liveAt(disp.cont).has(r) || this.liveAt(h.start).has(r));
+  const madeOuter = this.promote(outer, st, out);
+  itemRegs = new Set([...itemRegs].filter(r => !this.vars.has(r)));
   const made = this.promote([...this.regsWritten(bodyStart, jl.off)].filter(r => needed.has(r)), st, out, itemRegs);
   const item = this.newVar('e');
   const stBody = this.clone(st);
@@ -661,6 +688,7 @@ P.doForOf = function (h, st, out, loop) {
   (this.finStack = this.finStack || []).push(fin);
   const ctx = { header: h.start, exit: jl.off + jl.len, exit2: disp.cont, cont: jl.off, parent: loop, label: null };
   const body = [];
+  for (const r of outer) body.push({ t: 'expr', e: E.assign(E.id(this.vars.get(r)), E.id(item)) });
   this.walk(bodyStart, jl.off, stBody, body, ctx);
   this.flush(stBody, body);
   this.finStack.pop();
@@ -669,7 +697,7 @@ P.doForOf = function (h, st, out, loop) {
   const stmt = { t: 'forin', decl: 'const', name: item, of: true, isAwait: fo.isAwait, e: fo.iterable, body };
   if (ctx.label) stmt.label = ctx.label;
   out.push(stmt);
-  this.demote(made, disp.cont);
+  this.demote([...made, ...madeOuter], disp.cont);
   st.acc = null;
   return this.idxAt(disp.cont);
 };

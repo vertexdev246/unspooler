@@ -76,7 +76,7 @@ function expr(e, ind = '') {
     case 'member': return paren(e.obj, 19, ind) + (e.opt ? '?.' : (NAME.test(e.prop) ? '.' : '')) + (NAME.test(e.prop) ? e.prop : '[' + q(e.prop) + ']');
     case 'index': return paren(e.obj, 19, ind) + (e.opt ? '?.' : '') + '[' + expr(e.key, ind) + ']';
     case 'call':
-      if (e.recv) return callee(e, ind) + '.call(' + [e.recv, ...e.args].map(a => expr(a, ind)).join(', ') + ')';
+      if (e.recv) return callee(e, ind) + (e.opt ? '?' : '') + '.call(' + [e.recv, ...e.args].map(a => expr(a, ind)).join(', ') + ')';
       return callee(e, ind) + (e.opt ? '?.' : '') + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
     case 'new': return 'new ' + (callsInside(e.fn) ? '(' + expr(e.fn, ind) + ')' : paren(e.fn, 19, ind)) + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
     case 'bin': case 'logic': {
