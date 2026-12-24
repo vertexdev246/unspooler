@@ -35,20 +35,30 @@ const common = {
   define: { "process.env.NODE_ENV": '"production"' },
 };
 
+/** file name of a build's one entry bundle, e.g. "main-3KQ7ZP1A.js" */
+const entryFile = (result) => path.basename(Object.keys(result.metafile.outputs).find((f) => result.metafile.outputs[f].entryPoint));
+
 async function build() {
   fs.rmSync(dist, { recursive: true, force: true });
   fs.mkdirSync(assets, { recursive: true });
 
-  await esbuild.build({
+  // /assets/ is cached for a year (see _headers), so each bundle's name carries a
+  // content hash: main.js names the worker, and index.html names main.js
+  const hashed = { entryNames: "[name]-[hash]", metafile: true };
+
+  const worker = await esbuild.build({
     ...common,
+    ...hashed,
     entryPoints: { worker: path.join(root, "web", "worker-entry.js") },
     outdir: assets,
     minify: !serve,
     sourcemap: serve,
   });
 
-  await esbuild.build({
+  const main = await esbuild.build({
     ...common,
+    ...hashed,
+    define: { ...common.define, __WORKER_FILE__: JSON.stringify(entryFile(worker)) },
     entryPoints: { main: path.join(root, "web", "main.js") },
     outdir: assets,
     minify: !serve,
@@ -56,7 +66,10 @@ async function build() {
   });
 
   // static files
-  for (const f of ["index.html", "style.css", "favicon.svg"]) {
+  const html = fs.readFileSync(path.join(root, "web", "index.html"), "utf8");
+  if (!html.includes('src="assets/main.js"')) throw new Error("web/index.html no longer loads assets/main.js");
+  fs.writeFileSync(path.join(dist, "index.html"), html.replace('src="assets/main.js"', `src="assets/${entryFile(main)}"`));
+  for (const f of ["style.css", "favicon.svg"]) {
     const from = path.join(root, "web", f);
     if (fs.existsSync(from)) fs.copyFileSync(from, path.join(dist, f));
   }

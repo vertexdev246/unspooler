@@ -64,14 +64,14 @@ function setOutput(text) {
 }
 
 /* ---------------- worker ---------------- */
-// worker.js is built next to this file; avoid the literal new URL(...,import.meta.url)
+// The worker is built next to this file, under the name build.mjs fills in; avoid the literal new URL(...,import.meta.url)
 // pattern so esbuild leaves it alone and it resolves at runtime from assets/.
 const base = import.meta.url;
 let worker = null;
 let requestId = 0; // replies to older runs are ignored
 function spawnWorker() {
   worker?.terminate();
-  worker = new Worker(new URL("./worker.js", base), { type: "module" });
+  worker = new Worker(new URL("./" + __WORKER_FILE__, base), { type: "module" });
   worker.onmessage = onMessage;
   worker.onerror = (e) => { setRunning(false); showError(e.message || "Worker error"); };
 }
