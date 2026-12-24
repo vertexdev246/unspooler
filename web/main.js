@@ -68,40 +68,229 @@ function setOutput(text) {
 // pattern so esbuild leaves it alone and it resolves at runtime from assets/.
 const base = import.meta.url;
 let worker = null;
+let requestId = 0; // replies to older runs are ignored
 function spawnWorker() {
+  worker?.terminate();
   worker = new Worker(new URL("./worker.js", base), { type: "module" });
-  worker.onmessage = onResult;
-  worker.onerror = (e) => { running = false; showError(e.message || "Worker error"); setRunning(false); };
+  worker.onmessage = onMessage;
+  worker.onerror = (e) => { setRunning(false); showError(e.message || "Worker error"); };
 }
 spawnWorker();
 
 let running = false;
-let startTs = 0;
+let steps = [];
+let files = [];
+let filesFromBundle = false; // bundle modules are replaced by the next run, archive entries are not
+let finalCode = "";
+let selectedStep = -1; // -1: the final result
 
 function run() {
   if (running) return;
   const code = getInput().trim();
   if (!code) { showError("Paste some obfuscated JavaScript first."); return; }
-  running = true; startTs = performance.now();
   setRunning(true);
-  setStatus('<span class="spinner"></span>Deobfuscating…');
-  worker.postMessage({ code, options: { rename: $("rename").checked } });
+  setStatus('<span class="spinner"></span>Unspooling…');
+  if (filesFromBundle) {
+    files = [];
+    renderFiles([]);
+    filesFromBundle = false;
+  }
+  resetResults();
+  setOutput("");
+  worker.postMessage({ type: "run", id: ++requestId, code, keepFiles: files.length > 0, options: { rename: $("rename").checked } });
 }
 
-function onResult(e) {
-  running = false;
-  setRunning(false);
-  const msg = e.data;
-  if (msg && msg.ok) {
-    const r = msg.result;
-    setOutput(r.code);
+function onMessage(e) {
+  const msg = e.data || {};
+  if (msg.id !== requestId) return;
+  if (msg.type === "step") {
+    steps[msg.step.index] = msg.step;
+    renderSteps();
+    showDrawer(files.length ? currentTab : "steps");
+    setStatus('<span class="spinner"></span>Unspooling… step ' + steps.length);
+  } else if (msg.type === "done") {
+    setRunning(false);
     hideStatus();
-    renderDetection(r.detection);
-    renderStats(r);
-  } else {
-    showError(msg?.error || "Failed to deobfuscate.");
+    steps = msg.steps;
+    finalCode = msg.code;
+    selectedStep = -1;
+    if (msg.modules) {
+      files = msg.modules;
+      filesFromBundle = true;
+      renderFiles(files);
+    }
+    setOutput(msg.code);
+    renderDetection(msg.detection);
+    renderStats(msg);
+    renderSteps();
+    renderText("trace", formatTrace(msg.trace));
+    renderText("disassembly", msg.disassembly);
+    if (msg.steps.length || files.length || msg.trace) showDrawer(files.length ? currentTab : "steps");
+  } else if (msg.type === "binary") {
+    setRunning(false);
+    hideStatus();
+    files = msg.files;
+    onBinary(msg);
+  } else if (msg.type === "stepCode") {
+    if (msg.index === selectedStep) setOutput(msg.code);
+  } else if (msg.type === "fileCode") {
+    loadSource(msg.code);
+    filesFromBundle = false; // opened from the list: keep the list
+    run();
+  } else if (msg.type === "error") {
+    setRunning(false);
+    showError(msg.error);
   }
 }
+
+/* ---------------- binary input (.jsc / .asar) ---------------- */
+function loadSource(text) {
+  input.dispatch({ changes: { from: 0, to: input.state.doc.length, insert: text } });
+}
+
+async function openFile(file) {
+  if (!file) return;
+  if (running) spawnWorker(); // drop the run in progress
+  setRunning(false);
+  files = [];
+  renderFiles([]);
+  resetResults();
+  const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  const binary = /\.(jsc|asar)$/i.test(file.name) || (head.length >= 4 && head[2] === 0xde && head[3] === 0xc0) || (head[0] === 4 && head[1] === 0 && head[2] === 0 && head[3] === 0);
+  if (!binary) {
+    loadSource(await file.text());
+    hideStatus();
+    return;
+  }
+  loadSource("");
+  setOutput("");
+  setRunning(true);
+  setStatus('<span class="spinner"></span>Reading ' + escapeHtml(file.name) + "…");
+  const buffer = await file.arrayBuffer();
+  worker.postMessage({ type: "binary", id: ++requestId, buffer, name: file.name }, [buffer]);
+}
+
+function onBinary(msg) {
+  renderFiles(files, msg.notes);
+  const usable = files.filter((f) => f.size != null);
+  if (msg.kind === "asar") {
+    showDrawer("files");
+    if (!files.length) showError("No scripts found in this archive.");
+    return;
+  }
+  if (msg.kind === "jsc") showDrawer("files");
+  if (usable.length) openEntry(files.indexOf(usable[0]));
+  else showError(files[0]?.error || "Nothing readable in this file.");
+}
+
+function openEntry(index) {
+  const f = files[index];
+  if (!f || running) return;
+  for (const [i, li] of [...$("files").querySelectorAll("li.item")].entries()) li.classList.toggle("active", i === index);
+  if (f.error) return showError(f.path + ": " + f.error);
+  if (f.size == null) return showError(f.path + " is not a script.");
+  worker.postMessage({ type: "fileCode", id: requestId, index });
+}
+
+/* ---------------- results drawer ---------------- */
+let currentTab = "steps";
+const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const size = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB");
+
+function resetResults() {
+  steps = [];
+  finalCode = "";
+  selectedStep = -1;
+  renderSteps();
+  renderText("trace", "");
+  renderText("disassembly", "");
+  $("stats").textContent = "";
+  if (!files.length) $("drawer").hidden = true;
+  else showDrawer("files");
+}
+
+function showDrawer(tab) {
+  const available = { steps: steps.length > 0, files: files.length > 0, trace: !!$("trace").textContent, disassembly: !!$("disassembly").textContent };
+  if (!available[tab]) tab = Object.keys(available).find((k) => available[k]);
+  if (!tab) return ($("drawer").hidden = true);
+  currentTab = tab;
+  $("drawer").hidden = false;
+  for (const b of $("drawer").querySelectorAll(".tab")) {
+    b.hidden = !available[b.dataset.tab];
+    b.classList.toggle("active", b.dataset.tab === tab);
+    $(b.dataset.tab).hidden = b.dataset.tab !== tab;
+  }
+}
+
+function renderSteps() {
+  const list = $("steps");
+  list.textContent = "";
+  steps.forEach((s, i) => {
+    list.appendChild(item(`${i + 1}. ${s.title}`, `${size(s.beforeSize)} → ${size(s.afterSize)}`, s.why, i === selectedStep, () => selectStep(i)));
+  });
+  if (finalCode) list.appendChild(item("Final result", size(finalCode.length), "", selectedStep === -1, () => selectStep(-1)));
+}
+
+function item(title, meta, detail, active, onClick) {
+  const li = document.createElement("li");
+  li.className = "item" + (active ? " active" : "");
+  const button = document.createElement("button");
+  button.type = "button";
+  for (const [cls, text] of [["item-title", title], ["item-meta", meta], ["item-detail", detail]]) {
+    if (!text) continue;
+    const span = document.createElement("span");
+    span.className = cls;
+    span.textContent = text;
+    button.appendChild(span);
+  }
+  button.addEventListener("click", onClick);
+  li.appendChild(button);
+  return li;
+}
+
+function selectStep(i) {
+  if (running) return;
+  selectedStep = i;
+  renderSteps();
+  if (i === -1) setOutput(finalCode);
+  else worker.postMessage({ type: "stepCode", id: requestId, index: i });
+}
+
+function renderFiles(list, notes = []) {
+  const el = $("files");
+  el.textContent = "";
+  list.forEach((f, i) => {
+    const meta = [f.kind, f.v8 && String(f.v8).replace(/^(V8 )?/, "V8 "), f.size != null && size(f.size)].filter(Boolean).join(" · ");
+    const li = item(f.path, meta, f.error || "", false, () => openEntry(i));
+    if (f.error) li.classList.add("failed");
+    el.appendChild(li);
+  });
+  for (const n of notes) {
+    const li = document.createElement("li");
+    li.className = "note";
+    li.textContent = n;
+    el.appendChild(li);
+  }
+  if (!list.length) $("drawer").hidden = true;
+}
+
+function renderText(id, text) {
+  $(id).textContent = text || "";
+}
+
+function formatTrace(trace) {
+  if (!trace) return "";
+  const lines = [
+    "Observed by running the input in an isolated sandbox (" + trace.reason + ").",
+    trace.timedOut ? "Stopped: time or memory limit reached." : trace.error ? "Ended with: " + trace.error : "Ran to completion.",
+    "",
+    ...(trace.events.length ? trace.events : ["(no observable calls)"]),
+  ];
+  for (const g of trace.generated) lines.push("", `--- source passed to ${g.kind} ---`, g.code);
+  return lines.join("\n");
+}
+
+for (const b of document.querySelectorAll("#drawer .tab")) b.addEventListener("click", () => showDrawer(b.dataset.tab));
 
 /* ---------------- detection + stats ---------------- */
 function renderDetection(det) {
@@ -130,13 +319,15 @@ function renderDetection(det) {
 function renderStats(r) {
   const outLen = (r.code || "").length;
   const t = r.timeMs != null ? `${r.timeMs} ms` : "";
-  const errs = Array.isArray(r.errors) ? r.errors.length : 0;
+  const notes = [...(r.notes || []), ...(r.errors || [])];
+  const errs = notes.length;
   const parts = [];
   if (t) parts.push(t);
+  if (r.steps?.length) parts.push(`${r.steps.length} step${r.steps.length > 1 ? "s" : ""}`);
   parts.push(`${outLen.toLocaleString()} chars`);
   if (errs) parts.push(`${errs} note${errs > 1 ? "s" : ""}`);
   $("stats").textContent = parts.join("  ·  ");
-  if (errs) $("stats").title = r.errors.map((x) => (typeof x === "string" ? x : x.message || JSON.stringify(x))).join("\n");
+  $("stats").title = notes.map((x) => (typeof x === "string" ? x : x.message || JSON.stringify(x))).join("\n");
 }
 
 /* ---------------- status + buttons ---------------- */
@@ -144,6 +335,7 @@ function setStatus(html) { const s = $("status"); s.innerHTML = html; s.hidden =
 function showError(text) { const s = $("status"); s.textContent = text; s.hidden = false; s.classList.add("error"); }
 function hideStatus() { $("status").hidden = true; }
 function setRunning(on) {
+  running = on;
   const b = $("run");
   b.disabled = on;
   b.querySelector("span").textContent = on ? "Working…" : "Deobfuscate";
@@ -157,6 +349,12 @@ document.addEventListener("keydown", (e) => {
 
 $("clear").addEventListener("click", () => {
   input.dispatch({ changes: { from: 0, to: input.state.doc.length, insert: "" } });
+  if (running) spawnWorker();
+  setRunning(false);
+  requestId++;
+  files = [];
+  renderFiles([]);
+  resetResults();
   setOutput("");
   hideStatus();
   $("detect").textContent = "no input"; $("detect").className = "badge badge-muted"; $("detect").title = "";
@@ -179,11 +377,19 @@ examples.addEventListener("change", () => {
 
 $("file").addEventListener("change", async (e) => {
   const f = e.target.files && e.target.files[0];
-  if (!f) return;
-  const text = await f.text();
-  input.dispatch({ changes: { from: 0, to: input.state.doc.length, insert: text } });
   e.target.value = "";
+  await openFile(f);
 });
+
+// drag & drop anywhere; capture phase so the editor does not insert the file as text
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+window.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); }, true);
+window.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openFile(e.dataTransfer.files[0]);
+}, true);
 
 $("paste").addEventListener("click", async () => {
   try {

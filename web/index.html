@@ -57,7 +57,7 @@
         <span class="pane-title">Obfuscated input</span>
         <div class="pane-actions">
           <label class="linklike" for="file">Open file</label>
-          <input type="file" id="file" accept=".js,.txt,text/javascript" hidden />
+          <input type="file" id="file" accept=".js,.mjs,.cjs,.txt,.html,.jsc,.asar,text/javascript" hidden />
           <button class="linklike" id="paste">Paste</button>
         </div>
       </div>
@@ -76,10 +76,25 @@
     </div>
   </main>
 
+  <section id="drawer" class="drawer" hidden>
+    <div class="pane-head">
+      <div class="tabs">
+        <button type="button" class="tab" data-tab="steps">Steps</button>
+        <button type="button" class="tab" data-tab="files">Files</button>
+        <button type="button" class="tab" data-tab="trace">Behaviour trace</button>
+        <button type="button" class="tab" data-tab="disassembly">Disassembly</button>
+      </div>
+    </div>
+    <ol id="steps" class="drawer-body items"></ol>
+    <ul id="files" class="drawer-body items" hidden></ul>
+    <pre id="trace" class="drawer-body" hidden></pre>
+    <pre id="disassembly" class="drawer-body" hidden></pre>
+  </section>
+
   <footer class="footer">
     <span>Runs entirely in your browser — your code is never uploaded.</span>
     <span class="dot">·</span>
-    <span>Static parsing only; input is never executed.</span>
+    <span>Any execution of the input happens in an isolated sandbox.</span>
   </footer>
 
   <script type="module" src="assets/main.js"></script>
