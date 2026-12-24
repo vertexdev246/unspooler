@@ -1,0 +1,6 @@
+var self=this;function Old(a){if(!(this instanceof Old))return new Old(a);this.a=a;}Old.prototype={constructor:Old,get b(){return this.a+1;},inc:function(){this.a++;return this;}};Old.stat=function(){return arguments.length;};function Sub(){Old.apply(this,arguments);}Sub.prototype=Object.create(Old.prototype,{constructor:{value:Sub}});var s=new Sub(4);console.log(s.inc().inc().b,s instanceof Old,Old.stat(1,2,3),Old(1).a);
+for(var p in s)console.log(p);var fns=[];for(var i=0;i<3;i++)(function(i){fns.push(function(){return i*i;});})(i);console.log(fns.map(function(f){return f();}));
+switch(typeof s.a){case"string":console.log("s");case"number":console.log("n");default:console.log("d");break;case"x":console.log("x");}
+console.log((function(){return this===undefined;})(),(function(){"use strict";return this===undefined;})(),(function(a,b){arguments[0]=9;b=7;return[a,arguments[1]];})(1,2));
+var o={valueOf:function(){return 10;},toString:function(){return"str";}};console.log(o+1,`${o}`,o*2,o>5,o=="str",[o]+"");with_:{var q=1;if(q)break with_;q=2;}console.log(q);
+try{undefinedVar;}catch(e){console.log(e.message);}try{(void 0).x;}catch(e){console.log(e.constructor===TypeError);}console.log(delete s.a,s.a,"a"in s);var x=x||{};x.y=x.y||[];x.y.push(1,2);console.log(x,1,(2,3),!function(){}());

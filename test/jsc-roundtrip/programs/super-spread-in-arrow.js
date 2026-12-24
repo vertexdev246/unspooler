@@ -1,0 +1,1 @@
+class A{constructor(...a){this.a=a}}class B extends A{constructor(x,...y){const f=()=>super(...y,x,...y);f();}}console.log(new B(1,2,3).a);class C extends A{constructor(...y){super(0,...y,9);this.z=1;}}console.log(new C(4));"use strict";const g=function me(n){const h=()=>me;try{me=1}catch(e){console.log(e.name)}return h()===g};console.log(g());

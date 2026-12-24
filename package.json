@@ -8,7 +8,7 @@
     "build": "node build.mjs",
     "dev": "node build.mjs --serve",
     "clean": "rm -rf dist",
-    "test": "node test/run.mjs"
+    "test": "node test/run.mjs && node --test \"test/**/*.test.mjs\""
   },
   "devDependencies": {
     "@babel/generator": "^8.1.0",

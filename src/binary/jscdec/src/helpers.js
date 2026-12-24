@@ -25,7 +25,16 @@ module.exports = {
   $setProto: ['const $setProto = (o, p) => { if (p === null || typeof p === "object" || typeof p === "function") Object.setPrototypeOf(o, p); };'],
   $privateGet: ['const $privateGet = (pair) => { if (!pair.get) throw new TypeError("Private accessor was defined without a getter"); return pair.get; };'],
   $privateSet: ['const $privateSet = (pair) => { if (!pair.set) throw new TypeError("Private accessor was defined without a setter"); return pair.set; };'],
-  $accessor: ['const $accessor = (o, k, get, set) => { const d = { enumerable: true, configurable: true }; if (get !== null) d.get = get; if (set !== null) d.set = set; Object.defineProperty(o, k, d); };'],
+  $accessor: [`const $accessor = (o, k, get, set) => {
+  const d = { enumerable: true, configurable: true };
+  const key = typeof k === "symbol" ? (k.description === undefined ? "" : "[" + k.description + "]") : String(k);
+  for (const [kind, f] of [["get", get], ["set", set]]) {
+    if (f === null) continue;
+    if (f.name === kind + " ") Object.defineProperty(f, "name", { value: kind + " " + key, configurable: true });
+    d[kind] = f;
+  }
+  Object.defineProperty(o, k, d);
+};`],
   $asyncFromSync: [`const $asyncFromSync = (it) => {
   const next = it.next;
   const settle = async (r) => { if (r === null || typeof r !== "object") throw new TypeError("Iterator result is not an object"); const done = !!r.done; return { value: await r.value, done }; };

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const root = path.dirname(fileURLToPath(import.meta.url));
 const files = [root, path.join(root, "vm")]
   .filter((dir) => fs.existsSync(dir))
-  .flatMap((dir) => fs.readdirSync(dir).filter((f) => f.endsWith(".mjs") && f !== "run.mjs").map((f) => path.join(dir, f)))
+  .flatMap((dir) => fs.readdirSync(dir).filter((f) => f.endsWith(".mjs") && f !== "run.mjs" && !f.endsWith(".test.mjs")).map((f) => path.join(dir, f)))
   .concat(path.join(root, "coverage", "bundles.mjs"))
   .sort();
 

@@ -24,9 +24,10 @@ export function analyzeBinary(bytes, name = "input") {
   if (isAsar(bytes)) {
     const entries = readAsar(bytes);
     const files = entries
-      .filter((e) => /\.(jsc|[cm]?js)$/i.test(e.path) && !/(^|\/)node_modules\//.test(e.path))
+      // bytecode counts wherever it is and whatever it is called: loaders rename it
+      .filter((e) => (e.data && isJsc(e.data)) || (/\.(jsc|[cm]?js)$/i.test(e.path) && !/(^|\/)node_modules\//.test(e.path)))
       .map((e) => (e.data ? readEntry(e.path, e.data) : { path: e.path, kind: "other", error: e.note }));
-    const notes = [`Electron asar archive: ${entries.length} files, ${files.length} scripts outside node_modules`];
+    const notes = [`Electron asar archive: ${entries.length} files, ${files.length} read as code (scripts outside node_modules, and all V8 bytecode)`];
     return { kind: "asar", files, listing: entries.map((e) => e.path), notes };
   }
   if (isJsc(bytes)) return { kind: "jsc", files: [readEntry(name, bytes)], notes: ["V8 cached bytecode (bytenode / Electron .jsc)"] };
