@@ -74,6 +74,7 @@ export async function unspool(input, options = {}) {
   let code = input;
   const seen = new Set([hash(code)]);
   let detected = null;
+  let virtualized = null; // js-virtualizer functions still needing a VM file
   let recovered = false; // the program came out of an encoding, so its names are original
   let legacyRuns = 0;
   let legacyDirty = true;
@@ -148,6 +149,7 @@ export async function unspool(input, options = {}) {
           onPass: (name, did, snapshot) => passes.push({ name, did, code: snapshot() }),
         });
         errors = r.errors;
+        virtualized = r.virtualized ?? null;
         for (const [k, v] of Object.entries(r.stats || {})) stats[k] = v;
         if (/^(jsfuck|packer|jjencode|aaencode|jfogs)$/.test(Object.keys(r.stats || {})[0] || "")) recovered = true;
         if (r.code !== code && accept(r.code)) {
@@ -267,6 +269,6 @@ export async function unspool(input, options = {}) {
     trace = { reason: residual.join("; ") || "requested", events: r.events, ok: r.ok, timedOut: r.timedOut, error: r.error?.message ?? null, generated: r.captures.slice(0, 20).map((c) => ({ kind: c.kind, code: c.code.slice(0, 20000) })) };
   }
 
-  return { code: final, steps, trace, disassembly, notes: [...new Set(notes)], errors, stats, detected, timeMs: Date.now() - started };
+  return { code: final, virtualized, steps, trace, disassembly, notes: [...new Set(notes)], errors, stats, detected, timeMs: Date.now() - started };
 }
 

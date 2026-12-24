@@ -60,11 +60,13 @@ self.onmessage = async (e) => {
         modules,
         id,
         code: r.code,
+        virtualized: r.virtualized,
         steps: r.steps.map(summary),
         trace: r.trace,
         disassembly: r.disassembly,
         notes: r.notes,
         errors: r.errors,
+        virtualized: r.virtualized ?? null,
         detection,
         timeMs: Math.round(performance.now() - started),
       });

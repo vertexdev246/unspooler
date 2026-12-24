@@ -46,6 +46,10 @@ On top of the generic techniques there are exact reversal passes for known tools
 | **Dean Edwards' packer**, **JSFuck**, **jjencode / aaencode** | Decoded statically. |
 | **jfogs**, **gnirts**, **js-virtualizer** | Decoded / lifted where the shape is proven. |
 
+**js-virtualizer** shuffles its opcode numbers on every build, so its output can only be
+read together with the VM file generated alongside it. Attach that file with **Add VM
+file**; Unspooler asks for it when an input needs one.
+
 ## Binary inputs
 
 Open or drop these files:

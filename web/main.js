@@ -97,7 +97,7 @@ function run() {
   }
   resetResults();
   setOutput("");
-  worker.postMessage({ type: "run", id: ++requestId, code, keepFiles: files.length > 0, options: { rename: $("rename").checked } });
+  worker.postMessage({ type: "run", id: ++requestId, code, keepFiles: files.length > 0, options: { rename: $("rename").checked, companions: vmFile ? [vmFile.text] : [] } });
 }
 
 function onMessage(e) {
@@ -126,6 +126,7 @@ function onMessage(e) {
     renderText("trace", formatTrace(msg.trace));
     renderText("disassembly", msg.disassembly);
     if (msg.steps.length || files.length || msg.trace) showDrawer(files.length ? currentTab : "steps");
+    if (msg.virtualized) showVmNotice(msg.virtualized);
   } else if (msg.type === "binary") {
     setRunning(false);
     hideStatus();
@@ -330,9 +331,54 @@ function renderStats(r) {
   $("stats").title = notes.map((x) => (typeof x === "string" ? x : x.message || JSON.stringify(x))).join("\n");
 }
 
+/* ---------------- js-virtualizer VM file ---------------- */
+// Each js-virtualizer build shuffles its opcode numbers, and only the VM file
+// generated with the script knows the mapping.
+let vmFile = null; // { name, text }
+let runAfterVmPick = false;
+
+function setVmFile(f) {
+  vmFile = f;
+  $("vm-bar").hidden = !f;
+  $("vm-name").textContent = $("vm-name").title = f ? f.name : "";
+  $("vm-add").textContent = f ? "Replace VM file" : "Add VM file";
+}
+function pickVmFile(thenRun) {
+  runAfterVmPick = thenRun;
+  $("vm-file").click();
+}
+
+function showVmNotice({ count, vmPath, reason }) {
+  const fns = count === 1 ? "1 function is" : `${count} functions are`;
+  const wanted = vmPath ? `The script loads it as ${vmPath}.` : "";
+  const text = {
+    "vm-missing": `${fns} still virtualized by js-virtualizer. Add the VM file from the same build to recover the code. ${wanted}`,
+    "vm-unrecognized": `${fns} still virtualized: the file you added doesn't look like a js-virtualizer VM. ${wanted}`,
+    "vm-mismatch": `${fns} still virtualized: the VM file you added is from a different build. ${wanted}`,
+    unsupported: `${fns} still virtualized by js-virtualizer, because the bytecode uses something Unspooler can't convert yet.`,
+  }[reason];
+  const action = { "vm-missing": "Add VM file", "vm-unrecognized": "Choose another file", "vm-mismatch": "Choose another file" }[reason];
+  showNotice(text.trim(), action && { label: action, onClick: () => pickVmFile(true) });
+}
+
 /* ---------------- status + buttons ---------------- */
-function setStatus(html) { const s = $("status"); s.innerHTML = html; s.hidden = false; s.classList.remove("error"); }
-function showError(text) { const s = $("status"); s.textContent = text; s.hidden = false; s.classList.add("error"); }
+function setStatus(html) { const s = $("status"); s.innerHTML = html; s.hidden = false; s.classList.remove("error", "notice"); }
+function showError(text) { const s = $("status"); s.textContent = text; s.hidden = false; s.classList.remove("notice"); s.classList.add("error"); }
+function showNotice(text, action) {
+  const s = $("status");
+  const row = document.createElement("div");
+  row.className = "status-actions";
+  const button = (label, onClick) => {
+    const b = document.createElement("button");
+    b.className = "linklike"; b.textContent = label;
+    b.addEventListener("click", onClick);
+    row.append(b);
+  };
+  if (action) button(action.label, action.onClick);
+  button("Dismiss", hideStatus);
+  s.replaceChildren(text, row);
+  s.hidden = false; s.classList.remove("error"); s.classList.add("notice");
+}
 function hideStatus() { $("status").hidden = true; }
 function setRunning(on) {
   running = on;
@@ -356,6 +402,7 @@ $("clear").addEventListener("click", () => {
   renderFiles([]);
   resetResults();
   setOutput("");
+  setVmFile(null);
   hideStatus();
   $("detect").textContent = "no input"; $("detect").className = "badge badge-muted"; $("detect").title = "";
   $("stats").textContent = "";
@@ -390,6 +437,16 @@ window.addEventListener("drop", (e) => {
   e.stopPropagation();
   openFile(e.dataTransfer.files[0]);
 }, true);
+
+$("vm-add").addEventListener("click", () => pickVmFile(false));
+$("vm-remove").addEventListener("click", () => setVmFile(null));
+$("vm-file").addEventListener("change", async (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  setVmFile({ name: f.name, text: await f.text() });
+  e.target.value = "";
+  if (runAfterVmPick) run();
+});
 
 $("paste").addEventListener("click", async () => {
   try {

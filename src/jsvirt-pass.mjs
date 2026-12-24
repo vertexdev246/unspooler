@@ -14,16 +14,24 @@
  *   }
  *   with  const JSVM = require("<vm path>");
  *
- * The opcode numbering comes from a companion VM file (ctx.jsvTables, filled
+ * The opcode numbering comes from a companion VM file (ctx.jsv.tables(), read
  * by deobfuscate() from options.companions). Without one only the stock
  * numbering is tried, and only when the build provably didn't shuffle — we
  * can't prove that from the transpiled file alone, so we refuse instead.
+ *
+ * What is left virtualized is reported in ctx.jsv.unresolved:
+ *   { count, vmPath, reason } with reason one of
+ *   "vm-missing"       no VM file was given
+ *   "vm-unrecognized"  the given file holds no opcode table
+ *   "vm-mismatch"      the VM file belongs to another build
+ *   "unsupported"      the VM file is fine, the lifter can't handle the code
  */
 import { decodeBlob, disassemble, JsvError } from "./jsvirt.mjs";
 import { liftFunction, LiftError } from "./jsvirt-lift.mjs";
 
 export function unJsVirtualizer(ast, ctx, { traverse, t, parse, recrawl }) {
   recrawl(ast);
+  if (ctx.jsv) ctx.jsv.unresolved = null; // an earlier round's leftovers may be lifted by now
   const sites = [];
   const vmCtors = new Set(); // bindings of `const JSVM = require(...)`
   traverse(ast, {
@@ -41,14 +49,17 @@ export function unJsVirtualizer(ast, ctx, { traverse, t, parse, recrawl }) {
       const ctorB = fp.scope.getBinding(d.init.callee.name);
       if (!ctorB || !ctorB.path.isVariableDeclarator()) return;
       const isReq = (req) => t.isCallExpression(req) && t.isIdentifier(req.callee, { name: "require" }) && req.arguments.length === 1 && t.isStringLiteral(req.arguments[0]);
+      let vmPath;
       if (ctorB.constantViolations.length === 0) {
         if (!isReq(ctorB.path.node.init)) return;
+        vmPath = ctorB.path.node.init.arguments[0].value;
       } else {
         // `var JSVM; … JSVM = require("…");` (JS-Confuser Moved Declarations): one assignment,
         // a top-level statement of the wrapper's own statement list, before every use of the wrapper
         if (ctorB.path.node.init || ctorB.constantViolations.length !== 1) return;
         const asg = ctorB.constantViolations[0];
         if (!asg.isAssignmentExpression({ operator: "=" }) || !isReq(asg.node.right) || !asg.parentPath.isExpressionStatement()) return;
+        vmPath = asg.node.right.arguments[0].value;
         const stmt = asg.parentPath;
         const fnStmt = fp.isFunctionDeclaration() ? fp : fp.parentPath.isVariableDeclarator() ? fp.parentPath.parentPath : null;
         if (!fnStmt || stmt.parentPath !== fnStmt.parentPath || !Array.isArray(stmt.container)) return;
@@ -90,25 +101,33 @@ export function unJsVirtualizer(ast, ctx, { traverse, t, parse, recrawl }) {
         const direct = isParam ? true : ob ? ob.constantViolations.length === 0 : !assignedGlobals(ast, name, traverse, t);
         depMap.set(p.key.value, { name, kind: isParam ? "param" : "outer", direct });
       }
-      sites.push({ fp, blob: lc.arguments[0].value, enc: lc.arguments[1].value, depMap, outReg: ret.argument.property.value, isAsync: !!fn.async, ctorB });
+      sites.push({ fp, blob: lc.arguments[0].value, enc: lc.arguments[1].value, depMap, outReg: ret.argument.property.value, isAsync: !!fn.async, ctorB, vmPath });
       vmCtors.add(ctorB);
     },
   });
   if (!sites.length) return;
   ctx.detected = ctx.detected || "js-virtualizer";
 
-  const tables = ctx.jsvTables || [];
+  const tables = ctx.jsv ? ctx.jsv.tables() : [];
   let lifted = 0;
   const reasons = new Map();
-  const fail = (why) => reasons.set(why, (reasons.get(why) || 0) + 1);
+  const unresolved = []; // { reason, vmPath } per function left as it is
   for (const s of sites) {
+    const fail = (why, reason = "unsupported") => {
+      reasons.set(why, (reasons.get(why) || 0) + 1);
+      unresolved.push({ reason, vmPath: s.vmPath });
+    };
     let code;
     try { code = decodeBlob(s.blob, s.enc); } catch { fail("bytecode blob does not decode"); continue; }
     // pick the table that disassembles this blob cleanly; ambiguous => refuse
     const fits = [];
     for (const tb of tables) { try { fits.push({ tb, ins: disassemble(code, tb) }); } catch (e) { if (!(e instanceof JsvError)) throw e; } }
-    if (!tables.length) { fail("opcode table unknown — add the companion VM file (its opcode numbering is shuffled per build)"); continue; }
-    if (fits.length !== 1 && !(fits.length > 1 && fits.every((f) => sameTable(f.tb, fits[0].tb)))) { fail(fits.length ? "more than one VM file fits this bytecode" : "no companion VM file matches this bytecode"); continue; }
+    if (!tables.length) {
+      if (ctx.jsv?.companions) fail("no opcode table found in the companion VM file", "vm-unrecognized");
+      else fail("opcode table unknown — add the companion VM file (its opcode numbering is shuffled per build)", "vm-missing");
+      continue;
+    }
+    if (fits.length !== 1 && !(fits.length > 1 && fits.every((f) => sameTable(f.tb, fits[0].tb)))) { fail(fits.length ? "more than one VM file fits this bytecode" : "no companion VM file matches this bytecode", "vm-mismatch"); continue; }
     let src;
     try {
       src = liftFunction(fits[0].ins, code.length, { deps: s.depMap, outReg: s.outReg, isAsync: s.isAsync });
@@ -135,6 +154,11 @@ export function unJsVirtualizer(ast, ctx, { traverse, t, parse, recrawl }) {
     if (fresh.constantViolations.some((cv) => !cv.removed && !cv.parentPath?.removed)) continue;
     if (fresh.path.parentPath.node.declarations.length === 1) fresh.path.parentPath.remove();
     else fresh.path.remove();
+  }
+  if (ctx.jsv && unresolved.length) {
+    // a VM file problem is the one the user can fix, so it goes first
+    const first = unresolved.find((u) => u.reason !== "unsupported") || unresolved[0];
+    ctx.jsv.unresolved = { count: unresolved.length, ...first };
   }
   if (lifted) ctx.stats.jsVirtualizer = { lifted, total: sites.length };
   for (const [why, n] of reasons) ctx.errors.push(`js-virtualizer: ${n} virtualized function(s) left as-is: ${why}`);

@@ -140,12 +140,24 @@ select {
 .cm-editor.cm-focused { outline: none; }
 .cm-gutters { border-right: 1px solid var(--border); }
 
-/* status overlay (errors / spinner) */
+/* attached js-virtualizer VM file */
+.vm-bar {
+  display: flex; align-items: center; gap: 8px; padding: 6px 12px; font-size: 12.5px;
+  border-bottom: 1px solid var(--border); background: var(--panel); flex: none;
+}
+.vm-bar[hidden] { display: none; }
+.vm-label { color: var(--muted); flex: none; }
+.vm-name { font-family: var(--mono); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vm-bar .linklike { margin-left: auto; flex: none; }
+
+/* status overlay (errors / spinner / notices) */
 .status {
   position: absolute; inset: auto 12px 12px 12px; padding: 10px 12px; border-radius: 8px;
   border: 1px solid var(--border); background: var(--panel); color: var(--text);
   font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.12);
 }
+.status.notice { border-color: var(--warn); }
+.status-actions { display: flex; gap: 12px; margin-top: 8px; }
 .status.error { border-color: var(--danger); color: var(--danger); }
 .spinner {
   display: inline-block; width: 13px; height: 13px; margin-right: 8px; vertical-align: -2px;
