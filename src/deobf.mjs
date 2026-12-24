@@ -10,6 +10,7 @@ import * as t from "@babel/types";
 import { base91Decode, bytesToString } from "./util.mjs";
 import { reverseControlFlowFlattening } from "./cff.mjs";
 import { reverseStringArray, cleanObfioHelpers, reverseObfioStructure } from "./obfio.mjs";
+import { reverseSojson } from "./sojson.mjs";
 import { detectObfuscator } from "./detect.mjs";
 import { isJsfuck, unJsfuck } from "./jsfuck.mjs";
 import { unJsVirtualizer } from "./jsvirt-pass.mjs";
@@ -207,6 +208,14 @@ function nodeCode(node) {
 
 const passes = [];
 const pass = (name, fn) => passes.push({ name, fn });
+
+/* ================================================================== *
+ * Sojson / jsjiami V4–V7 — see sojson.mjs. First, while the           *
+ * rotation and decoder templates are still exactly as emitted.         *
+ * ================================================================== */
+pass("sojson", (ast, ctx) => {
+  reverseSojson(ast, ctx, canRunAtTopLevel);
+});
 
 /* ================================================================== *
  * 0. un-Pack (MEDIUM+): the whole program became                      *
@@ -638,9 +647,9 @@ pass("splitVarDecls", (ast) => {
  * statements the obfuscators merged ("simplify" in obfuscator.io).     *
  * ================================================================== */
 pass("splitSequences", (ast, ctx) => {
-  // obfuscator.io only: JS-Confuser's CFF reverser relies on comma-merged
+  // obfuscator.io (and Sojson, built on it) only: JS-Confuser's CFF reverser relies on comma-merged
   // state updates (normalize splits sequences for everyone at the end)
-  if (ctx.detected !== "javascript-obfuscator") return;
+  if (ctx.detected !== "javascript-obfuscator" && ctx.detected !== "sojson") return;
   const inList = (p) => p.parentPath.isBlockStatement() || p.parentPath.isProgram() || p.parentPath.isSwitchCase();
   traverse(ast, {
     ExpressionStatement: {
@@ -674,7 +683,7 @@ pass("obfioHelpers", (ast, ctx) => {
   cleanObfioHelpers(ast, ctx);
 });
 pass("obfioStructure", (ast, ctx) => {
-  reverseObfioStructure(ast, ctx, { foldNumbers: ctx.detected === "javascript-obfuscator" || ctx.detected === "jsdefender" });
+  reverseObfioStructure(ast, ctx, { foldNumbers: ["javascript-obfuscator", "jsdefender", "sojson"].includes(ctx.detected) });
 });
 
 /* ================================================================== *
@@ -3731,6 +3740,7 @@ function canRunAtTopLevel(body) {
     if (typeof node.type !== "string") return false;
     if (node.type === "ThisExpression" || (node.type === "Identifier" && node.name === "arguments")) return isTop;
     if (node.type === "Identifier" && node.name === "eval") return true; // direct vs indirect eval
+    if (node.type === "ReturnStatement" && isTop) return true; // also inside if / try / loops
     // nested function boundaries restart the "top level" meaning
     if (node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression" || node.type === "ClassDeclaration" || node.type === "ClassExpression")
       isTop = false;

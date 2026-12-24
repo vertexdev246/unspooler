@@ -19,6 +19,7 @@ passes. Supported today:
 | --- | --- |
 | **JS-Confuser** | Low / Medium / High presets — string encoding & concealing, control-flow flattening, opaque predicates, dispatcher, global/variable masking, pack, and more. |
 | **javascript-obfuscator** (obfuscator.io) | Default → High — string array (rotation / base64 / RC4 / wrappers), control-flow switch flattening, dead-code, number & string transforms, self-defending. |
+| **Sojson / jsjiami** | V4 – V7 — character-code payload (V4), rotated RC4 / base64 string tables (V5 – V7), control-flow storage, dead branches, self-defence and version checks. See [editions](#sojson--jsjiami-editions). |
 | **JSDefender** | Self-defending eval layers decrypted, constant/JSFuck helpers folded, switch-in-a-loop state machines rebuilt. |
 | **Dean Edwards' packer** | `eval(function(p,a,c,k,e,d){…})` unpacked statically (all token encodings). |
 | **JSFuck** | `[]()!+` programs parsed and recovered. |
@@ -27,6 +28,22 @@ passes. Supported today:
 
 Everything is **shape-matched**: constructs that don't match a known obfuscator
 template are left untouched, so Unspooler never guesses and never changes behaviour.
+
+### Sojson / jsjiami editions
+
+| Edition | Status |
+| --- | --- |
+| **V4** (`sojson.v4`, `jsjiami.com.v4`) | Reversed |
+| **V5** (`sojson.v5`, `jsjiami.com.v5`) | Reversed |
+| **V6** (`jsjiami.com.v6`) | Reversed |
+| **V7** (`jsjiami.com.v7`) | Reversed |
+| V1 – V3, V8 and later | **Not supported** — no public samples found. Named by the detector, output left as is. |
+| `jsjiami.com` / `sojson.com` files without a version number | Only as far as they reuse one of the schemes above (one sample seen). |
+
+Debugger traps and console blockers are kept in the output, because removing them
+would change what the program does. Text that cannot be decoded with certainty stays
+encoded and is reported. The samples behind this, and where each came from, are in
+[`test/sojson`](test/sojson/README.md).
 
 ## How it works
 
@@ -53,6 +70,13 @@ npm run dev      # builds + serves http://127.0.0.1:8788 (sourcemaps, unminified
 
 ```bash
 npm run build    # → dist/  (minified static site)
+```
+
+## Test
+
+```bash
+npm test
+npm run samples:sojson   # optional: fetch the public Sojson samples that are not vendored
 ```
 
 ## Deploy to Cloudflare Pages
