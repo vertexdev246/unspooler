@@ -168,6 +168,8 @@ export class Lifter {
     const self = all.find((v) => isPlain(v) && !Array.isArray(v) && v[MARK.self] === 1);
     this.scope = all.find((v) => isPlain(v) && !Array.isArray(v) && v[MARK.scope] === 1);
     if (!args && !list) throw new PeError("the runtime repacks its arguments");
+    // variables around the function, handed over in an array
+    this.scopes = all.find((v) => Array.isArray(v) && v[0] === MARK.scope + 0) ?? null;
     const swap = (mark) => (by, v) => (mark && v === mark ? by : v);
     this.given = {
       args: args ? swap(args) : (by, v) => { if (v === list) list.forEach((_, key) => { v[key] = sym("member", { obj: by, key }); }); return v; },
@@ -177,7 +179,7 @@ export class Lifter {
 
   /** the variables around the function, which it shares with code that is not lifted */
   surround() {
-    if (!this.scope) return;
+    if (!this.scope && !this.scopes) return;
     const elsewhere = { id: -1 };
     const vars = new Map();
     for (const [key, name] of this.outer) {
@@ -185,6 +187,12 @@ export class Lifter {
       v.captured = v.keep = v.external = true;
       v.name = name;
       vars.set(key, v);
+    }
+    if (this.scopes) {
+      const now = this.scopes.map((_, i) => sym("var", { v: vars.get(String(i)) }));
+      now.forEach((s, i) => { this.scopes[i] = s; });
+      this.rootHeap.set(this.scopes, now);
+      return;
     }
     this.cells.set(this.scope, { id: ++this.cellCount, vars, fn: elsewhere, parent: null, entry: true });
   }

@@ -128,7 +128,7 @@ export function closureOf(binding, cache) {
   return result;
 }
 
-const constantArg = (n) => isLiteralNode(n) || (t.isBinaryExpression(n) && constantArg(n.left) && constantArg(n.right));
+const constantArg = (n) => isLiteralNode(n) || t.isBigIntLiteral(n) || (t.isBinaryExpression(n) && constantArg(n.left) && constantArg(n.right));
 
 /** follow `var alias = decoder;` */
 function resolveFunction(binding, depth = 0) {

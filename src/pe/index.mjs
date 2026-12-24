@@ -75,7 +75,7 @@ function byFunction(code, split, sites, { deadline, debug }) {
   if (!whole) notes.push(`Some functions are still bytecode: ${explain(failure)}.`);
   return {
     code: babelGenerate(program, { comments: false, jsescOption: { minimal: true } }).code,
-    notes, stats: { ok: true, doubtful: false, functions: lifted.size, partial: !whole },
+    notes, stats: { ok: true, doubtful: false, functions: lifted.size, partial: !whole, inline: !!split.whole },
   };
 }
 

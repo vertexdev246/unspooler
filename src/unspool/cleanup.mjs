@@ -400,6 +400,9 @@ export function foldRandomTests(ast) {
 
 /* ------------------------------------------------------- split declarations */
 
+/** nothing in it runs yet */
+const definesFunction = (s) => s.type === "FunctionDeclaration" || (s.type === "VariableDeclaration" && s.declarations.every((d) => t.isFunction(d.init))) || (s.type === "ExpressionStatement" && s.expression.type === "AssignmentExpression" && s.expression.left.type === "Identifier" && t.isFunction(s.expression.right));
+
 /** `let x; … x = 1;` as `let x = 1;` where nothing uses it earlier */
 export function joinDeclarations(ast, { evidence }) {
   if (!evidence) return null;
@@ -418,7 +421,7 @@ export function joinDeclarations(ast, { evidence }) {
         if (k <= i) continue;
         const first = list[k];
         const position = (r) => { for (let q = r; q; q = q.parentPath) if (list.includes(q.node)) return list.indexOf(q.node); return -1; };
-        const early = (r) => { const at = position(r); return at < k ? !(at >= 0 && list[at].type === "FunctionDeclaration") : at === k && r.node !== first.expression && r.node !== first.expression.left; };
+        const early = (r) => { const at = position(r); return at < k ? !(at >= 0 && definesFunction(list[at])) : at === k && r.node !== first.expression && r.node !== first.expression.left; };
         if ([...b.referencePaths, ...b.constantViolations].some(early)) continue;
         const only = b.constantViolations.length === 1;
         list[k] = t.variableDeclaration(d.kind === "var" ? "var" : only ? "const" : "let", [t.variableDeclarator(one.id, first.expression.right)]);
@@ -433,4 +436,63 @@ export function joinDeclarations(ast, { evidence }) {
   join(root);
   root.traverse({ BlockStatement: join, SwitchCase: join });
   return joined ? { title: "Join declarations with their values", why: `${joined} variable(s) declared apart from their first value` } : null;
+}
+
+/* ------------------------------------------------------------ last touches */
+
+/** copies of variables that never change, wrappers and `return`s that do nothing */
+export function tidyLeftovers(ast, { evidence, isMachineName }) {
+  if (!evidence) return null;
+  let copies = 0, wrappers = 0, functions = 0;
+  let root = programPath(ast, true);
+  const stable = (b) => b && (!b.constantViolations.length) && (b.kind === "param" || b.kind === "const" || b.kind === "let" || b.kind === "local" || b.path.isCatchClause());
+  root.traverse({
+    VariableDeclarator(p) {
+      const { id, init } = p.node;
+      if (id.type !== "Identifier" || init?.type !== "Identifier" || !isMachineName(id.name) || p.parentPath.parentPath.isFor() || p.parent.kind === "var") return;
+      const b = p.scope.getBinding(id.name), from = p.scope.getBinding(init.name);
+      if (!stable(b) || !stable(from) || b === from) return;
+      if (b.referencePaths.some((r) => r.scope.getBinding(init.name) !== from || (r.parentPath.isObjectProperty() && r.parent.shorthand))) return;
+      for (const r of b.referencePaths) r.replaceWith(t.identifier(init.name));
+      for (const r of b.referencePaths) from.reference(r);
+      p.remove();
+      copies++;
+    },
+  });
+  root = programPath(ast, true);
+  const quietReturn = (s) => s?.type === "ReturnStatement" && !s.argument;
+  root.traverse({
+    Function: {
+      exit(p) {
+        if (p.node.body.type !== "BlockStatement") return;
+        const list = p.node.body.body;
+        while (quietReturn(list.at(-1))) { list.pop(); wrappers++; }
+        // `(function () { (function () { … })(); })()`
+        const only = list.length === 1 && list[0].type === "ExpressionStatement" && list[0].expression.type === "CallExpression" ? list[0].expression : null;
+        const outer = p.parentPath.isCallExpression() && p.key === "callee" && p.parentPath.parentPath.isExpressionStatement();
+        if (!only || !outer || only.callee.type !== "FunctionExpression" || only.arguments.length || p.node.params.length || only.callee.id || only.callee.params.length || only.callee.async || only.callee.generator || p.node.async || p.node.generator) return;
+        p.node.body = only.callee.body;
+        wrappers++;
+      },
+    },
+    CallExpression(p) {
+      // arguments a function has no parameters for
+      const f = p.node.callee;
+      if (f.type !== "FunctionExpression" || f.params.length || !p.node.arguments.length || !p.node.arguments.every((a) => isLiteralNode(a) || (a.type === "ObjectExpression" && !a.properties.length))) return;
+      let uses = false;
+      t.traverseFast(f, (n) => { if (n.type === "Identifier" && n.name === "arguments") uses = true; });
+      if (uses) return;
+      p.node.arguments = [];
+      wrappers++;
+    },
+    VariableDeclaration(p) {
+      const [d] = p.node.declarations;
+      if (p.node.kind !== "const" || p.node.declarations.length !== 1 || d.id.type !== "Identifier" || d.init?.type !== "FunctionExpression" || d.init.id || !isMachineName(d.id.name) || !Array.isArray(p.container)) return;
+      const { params, body, generator, async } = d.init;
+      p.replaceWith(t.functionDeclaration(d.id, params, body, generator, async));
+      functions++;
+    },
+  });
+  const total = copies + wrappers + functions;
+  return total ? { title: "Tidy up", why: `${copies} copy(ies) of variables that never change, ${wrappers} empty wrapper(s) or return(s), ${functions} function(s) written as constants` } : null;
 }

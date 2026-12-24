@@ -286,6 +286,8 @@ export function makeHost(I) {
       if (Array.isArray(thisv) && STRUCTURAL.has(f.name) && Array.prototype[f.name] === f && !I.hooks?.isCell(thisv)) {
         return I.lifting ? I.callMethod(thisv, f.name, args) : result(f.apply(thisv, args));
       }
+      // a copy of the arguments, which nothing changes afterwards
+      if (thisv instanceof Sym && thisv.k === "args" && f === Array.prototype.slice && !args[0] && args.length < 2) return thisv;
       const collection = thisv instanceof Map || thisv instanceof WeakMap || thisv instanceof Set || thisv instanceof WeakSet;
       if (collection && args[0] instanceof Sym) return f.name === "has" ? false : f.name === "get" ? undefined : thisv;
       if (!special.has(f) && !collection && (thisv instanceof Sym || args.some((a) => a instanceof Sym || (Array.isArray(a) && a.some((x) => x instanceof Sym))))) {

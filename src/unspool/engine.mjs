@@ -15,7 +15,8 @@ import { unpackDynamic, execute, mayGenerateCode } from "./unpack.mjs";
 import { inlineDecoders } from "./decoders.mjs";
 import { foldConstants, inlineProxies, removeDeadBranches, unflattenSwitches, removeAntiDebug, normalizeLiterals } from "./simplify.mjs";
 import { unflattenMachines } from "./flow.mjs";
-import { inlineEval, usesDirectEval, undoMixedArithmetic, removeUnusedCalculations, splitFunctionTables, inlineBoundBuiltins, removeSelfChecks, removeIdentityCalls, foldRandomTests, joinDeclarations } from "./cleanup.mjs";
+import { splitDispatchers, splitScopeArrays, inlineObjectMakers } from "./dispatch.mjs";
+import { inlineEval, usesDirectEval, undoMixedArithmetic, removeUnusedCalculations, splitFunctionTables, inlineBoundBuiltins, removeSelfChecks, removeIdentityCalls, foldRandomTests, joinDeclarations, tidyLeftovers } from "./cleanup.mjs";
 
 // absent until / unless the VM devirtualizer is part of the build
 const vmModule = await import("../vm/index.mjs").catch(() => null);
@@ -198,8 +199,10 @@ export async function unspool(input, options = {}) {
           if (dropped.some((e) => e.startsWith("module"))) notes.push("the interpreter's own `module.exports` was dropped with it");
           if (dropped.some((e) => e.startsWith("set"))) notes.push("the interpreter's own timers, which watch for debuggers, were dropped with it");
           stackVmFailure = null;
-          stackVmTime = 0;
-          recovered = legacyDirty = true;
+          legacyDirty = true;
+          // functions that were compiled one by one may come up one by one, and
+          // the names around them are still the obfuscator's
+          if (!r.stats.inline) { recovered = true; stackVmTime = 0; }
           continue;
         }
       } else if (r.notes.length) stackVmFailure ||= r.notes;
@@ -295,6 +298,9 @@ export async function unspool(input, options = {}) {
     const techniques = [
       ["unwrap-functions", /=>/, (a) => unwrapFunctions(a, { deadline: started + limits.timeMs })],
       ["inline-eval", /\beval\s*\(\s*["'`]/, inlineEval],
+      ["dispatcher", /\bswitch\b/, splitDispatchers],
+      ["scope-arrays", /=\s*\[\s*\]/, splitScopeArrays],
+      ["object-makers", /\[\s*\d+\s*,/, inlineObjectMakers],
       ["constant-folding", /["'`\d[\]]/, foldConstants],
       ["dead-code", /\bif\b|\?|&&|\|\||\bwhile\b|\breturn\b|\bbreak\b|\bcontinue\b|\bthrow\b/, removeDeadBranches],
       ["string-decoder", /[\w$\]]\s*\(\s*(-\s*)?[\d"'!)]/, inlineDecoders],
@@ -310,6 +316,7 @@ export async function unspool(input, options = {}) {
       ["anti-debug", /debugger/, removeAntiDebug],
       ["literals", /\\[xu]|\[\s*["']|0[xXbBoO][0-9a-fA-F]/, normalizeLiterals],
       ["declarations", /\b(var|let)\s+[\w$]+\s*[,;]/, joinDeclarations],
+      ["tidy", /./, tidyLeftovers],
     ];
     let progressed = false;
     // timers and warnings show in the sandbox, so this is not compared there

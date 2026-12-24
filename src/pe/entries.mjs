@@ -100,7 +100,14 @@ export function findEntries(ast) {
  * An argument is known if it can be worked out from literals and the runtime.
  */
 export function findInlineEntries(ast, sites) {
-  const { body } = ast.program;
+  // the whole file may sit in a function that runs once
+  let { body } = ast.program;
+  while (body.length === 1 && body[0].type === "ExpressionStatement" && body[0].expression.type === "CallExpression" && body[0].expression.callee.type === "FunctionExpression" && !body[0].expression.arguments.length) body = body[0].expression.callee.body.body;
+  const declared = new Set();
+  walk(ast.program, (n) => {
+    if (n.type === "VariableDeclarator" || n.type === "CatchClause") Object.keys(t.getBindingIdentifiers(n.id ?? n.param ?? t.identifier("undefined"))).forEach((k) => declared.add(k));
+    if (t.isFunction(n)) { n.params.forEach((p) => Object.keys(t.getBindingIdentifiers(p)).forEach((k) => declared.add(k))); if (n.id) declared.add(n.id.name); }
+  });
   const top = new Map();
   for (const s of body) for (const n of Object.keys(t.getBindingIdentifiers(s, false, true))) top.set(n, s);
   const machines = new Set();
@@ -114,14 +121,29 @@ export function findInlineEntries(ast, sites) {
     walk(n, (x) => {
       if (/^(Function|Arrow|Assignment|Update|Await|Yield|This|New|TaggedTemplate|Object)/.test(x.type)) ok = false;
       if (x.type === "CallExpression" && !isId(x.callee)) ok = false;
-      if (x.type === "Identifier") { if (top.get(x.name)?.type === "FunctionDeclaration") out.add(x.name); else ok = false; }
+      if (x.type === "Identifier") { if (/^(Function|Variable)Declaration$/.test(top.get(x.name)?.type)) out.add(x.name); else ok = false; }
       return ok;
     });
     return ok ? out : null;
   };
+  /** `x`, or `typeof x === "undefined" ? globalThis.x : x` of a variable there is */
+  const variable = (n) => {
+    if (isId(n)) return declared.has(n.name) ? n.name : null;
+    const { test, alternate } = n;
+    return n.type === "ConditionalExpression" && isId(alternate) && declared.has(alternate.name) && test.type === "BinaryExpression" && /^===?$/.test(test.operator) &&
+      test.left.type === "UnaryExpression" && test.left.operator === "typeof" && isId(test.left.argument, alternate.name) && test.right.value === "undefined" ? alternate.name : null;
+  };
   /** `{get 0() { return x; }}` or `[x, y]` as key -> variable */
   const captures = (n) => {
     const names = new Map();
+    if (n.type === "ArrayExpression") {
+      for (const [i, e] of n.elements.entries()) {
+        const v = e && variable(e);
+        if (!v || top.has(v)) return null;
+        names.set(String(i), v);
+      }
+      return names;
+    }
     if (n.type !== "ObjectExpression") return null;
     for (const p of n.properties) {
       const b = p.type === "ObjectMethod" ? p.body.body : null;
@@ -136,18 +158,22 @@ export function findInlineEntries(ast, sites) {
   const entries = [];
   const used = new Set();
   walk(ast.program, (fn) => {
-    if (!t.isFunction(fn) || fn.generator || fn.async || fn.body.type !== "BlockStatement" || fn.body.body.length !== 1 || !fn.params.every((p) => isId(p))) return true;
-    const call = fn.body.body[0].type === "ReturnStatement" ? fn.body.body[0].argument : null;
+    if (!t.isFunction(fn) || fn.generator || fn.async || fn.body.type !== "BlockStatement") return true;
+    const last = fn.body.body.at(-1);
+    const rest = fn.params.length === 1 && fn.params[0].type === "RestElement" && isId(fn.params[0].argument) ? fn.params[0].argument.name : null;
+    if (last?.type !== "ReturnStatement" || !(rest || fn.params.every((p) => isId(p))) || !fn.body.body.slice(0, -1).every((s) => s.type === "VariableDeclaration" && inert(s))) return true;
+    const call = last.argument;
     if (call?.type !== "CallExpression" || !isId(call.callee) || !machines.has(call.callee.name)) return true;
-    const names = fn.params.map((p) => p.name);
+    const names = fn.params.map((p) => p.name ?? null);
     let outer = new Map();
     const deps = new Set([call.callee.name]);
     let given = 0;
     const roles = call.arguments.map((a) => {
       if (a.type === "ThisExpression") return "self";
+      if (rest && isId(a, rest)) { given++; return "args"; }
+      if (!rest && a.type === "ArrayExpression" && a.elements.length === names.length && a.elements.every((e, i) => isId(e, names[i])) && (names.length || a === call.arguments.at(-1))) { given++; return "list"; }
       const c = captures(a);
-      if (c?.size) { outer = c; return "scope"; }
-      if (a.type === "ArrayExpression" && a.elements.length === names.length && a.elements.every((e, i) => isId(e, names[i])) && (names.length || a === call.arguments.at(-1))) { given++; return "list"; }
+      if (c?.size) { outer = c; return a.type === "ArrayExpression" ? "scopes" : "scope"; }
       const d = a.type === "ObjectExpression" && !a.properties.length ? new Set() : needs(a);
       if (!d) return null;
       for (const n of d) deps.add(n);
@@ -169,7 +195,7 @@ export function findInlineEntries(ast, sites) {
     walk(top.get(n), (x) => { if (isId(x) && top.has(x.name) && !own.has(x.name)) used.add(x.name); });
   }
   const runtime = body.filter((s) => [...used].some((n) => top.get(n) === s));
-  return { runtime, rest: body.filter((s) => !runtime.includes(s)), entries, names: new Map(), whole: ast.program };
+  return { runtime, rest: body.filter((s) => !runtime.includes(s)), entries, names: new Map(), body, whole: ast.program };
 }
 
 /** a file that starts the runtime and makes one of the calls, with marks for what the caller supplies */
@@ -178,6 +204,7 @@ export function entryProgram(split, entry) {
     const role = entry.roles[i];
     if (role === "fixed") return generate(a).code;
     if (role === "list") return JSON.stringify([MARK.args, ...a.elements.map((_, k) => MARK.args + k)]) + ".slice(1)";
+    if (role === "scopes") return JSON.stringify([MARK.scope, ...a.elements.map((_, k) => MARK.scope + k)]) + ".slice(1)";
     return role === "id" ? JSON.stringify(a.value) : MARK[role];
   });
   const tail = parser.parse(`
@@ -216,5 +243,8 @@ export function rebuild(split, lifted) {
   }
   let needed = lifted.size < split.entries.length;
   for (const s of split.rest) walk(s, (n) => { if (isId(n) && gone.has(n.name)) needed = true; return !needed; });
-  return needed ? null : t.program(split.rest);
+  if (needed) return null;
+  if (!split.body) return t.program(split.rest);
+  split.body.splice(0, split.body.length, ...split.rest);
+  return split.whole;
 }
