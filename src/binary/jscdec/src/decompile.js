@@ -28,11 +28,11 @@ function hasEffect(e) {
   if (!e || typeof e !== 'object') return false;
   switch (e.k) {
     case 'call': case 'new': case 'assign': case 'await': case 'yield': case 'tagged': return true;
-    case 'lit': case 'id': case 'undef': case 'hole': case 'raw': case 'regexp': case 'fn': case 'classdesc': case 'tmplobj': return false;
+    case 'lit': case 'id': case 'undef': case 'hole': case 'raw': case 'regexp': case 'fn': case 'classdesc': case 'tmplobj': case 'privacc': case 'accpair': return false;
     case 'member': return hasEffect(e.obj);
     case 'index': return hasEffect(e.obj) || hasEffect(e.key);
     case 'bin': case 'logic': return hasEffect(e.l) || hasEffect(e.r);
-    case 'un': case 'tostr': case 'spread': return hasEffect(e.e);
+    case 'un': case 'tonum': case 'tostr': case 'spread': return hasEffect(e.e);
     case 'cond': return hasEffect(e.c) || hasEffect(e.a) || hasEffect(e.b);
     case 'arr': return e.elems.some(hasEffect);
     case 'obj': return e.props.some(p => hasEffect(p.value) || (p.computed && hasEffect(p.key)));
@@ -134,7 +134,9 @@ class FnDec {
   accLive(off) { const i = this.at.get(off); return i !== undefined && this.live.acc[i]; }
 
   initState() {
-    return { acc: null, regs: new Map(), chain: this.chain0, ctxRegs: new Map(), pend: null, susp: null };
+    const regs = new Map();
+    if (this.bc.newTarget && !/Gen|Async|Default/.test(this.sfi.kind)) regs.set(-7 - this.bc.newTarget, E.id('new.target'));
+    return { acc: null, regs, chain: this.chain0, ctxRegs: new Map(), pend: null, susp: null };
   }
   clone(st) { return { acc: st.acc, regs: new Map(st.regs), chain: st.chain, ctxRegs: new Map(st.ctxRegs), pend: st.pend, susp: st.susp }; }
 
@@ -167,8 +169,8 @@ class FnDec {
       st.regs.set(r, id);
       return;
     }
-    const lazyId = e.k === 'id' && e.name && !this.mutable.has(e.name) && (/^\$[a-z]+\d*$/.test(e.name) || e.name[0] === '#' || e.name[0] === '.' || /^__p\d+$/.test(e.name) || e.name === 'this' || this.paramNames.includes(e.name));
-    if (e.k === 'lit' || e.k === 'undef' || e.k === 'raw' || e.k === 'hole' || lazyId || e.k === 'obj' || e.k === 'arr' || e.k === 'classdesc' || e.k === 'tmplobj') { st.regs.set(r, e); return; }
+    const lazyId = e.k === 'id' && e.name && !this.mutable.has(e.name) && (/^\$[a-z]+\d*$/.test(e.name) || e.name[0] === '#' || e.name[0] === '.' || /^__p\d+$/.test(e.name) || e.name === 'this' || e.name === 'new.target' || this.paramNames.includes(e.name));
+    if (e.k === 'lit' || e.k === 'undef' || e.k === 'raw' || e.k === 'hole' || lazyId || e.k === 'obj' || e.k === 'arr' || e.k === 'classdesc' || e.k === 'tmplobj' || e.k === 'privacc' || e.k === 'accpair' || e.slot) { st.regs.set(r, e); return; }
     const n = this.newVar();
     out.push({ t: 'var', kind: 'const', name: n, e });
     this.tempDefs.set(n, e);
@@ -200,7 +202,9 @@ class FnDec {
     const sc = chain[depth];
     if (!sc) return E.raw('/*ctx' + depth + '.' + slot + '*/');
     const nm = sc.names[slot - 2 - sc.extSlot];
-    if (nm && nm[0] === '#' && sc.modes[slot - 2 - sc.extSlot] === 'private') return E.member(this.brandObj || E.id('this'), nm);
+    if (nm && nm[0] === '#' && sc.modes[slot - 2 - sc.extSlot] === 'private') return { ...E.member(this.brandObj || E.id('this'), nm), slot: true };
+    if (nm && nm[0] === '.' && sc.type === 'class' && nm !== '.brand' && nm !== '.home_object' && nm !== '.static_home_object') return { ...E.id(nm), computedField: true };
+    if (nm && sc.type === 'class') return { ...E.id(nm), classBinding: true };
     return E.id(nm || ('ctx' + depth + '_' + slot));
   }
 

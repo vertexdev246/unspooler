@@ -97,12 +97,16 @@ P.emitStore = function (st, out, target) {
   const v = this.take(st);
   if (v.k === 'hole') return;
   const privateName = target.k === 'id' ? target.name : target.k === 'member' ? target.prop : null;
-  if (typeof privateName === 'string' && privateName[0] === '#') { // the class prints its private names itself
+  if (typeof privateName === 'string' && privateName[0] === '#') {
+    const built = this.builtClass?.scope === st.chain[0] ? this.builtClass.info : null; // private accessors are stored once the class exists
+    const add = (fn) => { if (built) built.methods.push(this.privateMember(privateName, fn)); else (this.privateFns = this.privateFns || []).push({ key: privateName, fn }); }; // the class prints its private names itself
+    if (v.k === 'accpair') { v.fns.forEach(add); return; }
     const f = v.k === 'fn' ? v : this.takeFn(v, out);
-    if (f) (this.privateFns = this.privateFns || []).push({ key: privateName, fn: f });
+    if (f) add(f);
     return;
   }
-  { const cls = this.classOf(v); if (cls && target.k === 'id' && target.name === cls.info.name) { st.acc = { e: v, used: true }; return; } }
+  { const cls = this.classOf(v); if (cls && target.classBinding) { st.acc = { e: v, used: true }; return; } }
+  if (target.k === 'id' && target.computedField) { (this.fieldKeys = this.fieldKeys || []).push({ field: target.name, key: v, computed: true }); st.acc = { e: v, used: true }; return; }
   if (target.k === 'id' && typeof target.name === 'string' && target.name[0] === '.') return; // V8 internals (.home_object)
   // after a store the value IS the target; keeping the expression would evaluate it twice (++c)
   if (v.k !== 'lit' && v.k !== 'undef') st.acc = { e: target, used: true };
@@ -132,7 +136,8 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
     if (this.skipRegs?.get(-7 - op)?.some(([a, b]) => ins.off >= a && ins.off <= b)) return nextI;
     if (e.chain) { st.regs.set(-7 - op, e); return nextI; }
     this.setReg(st, op, e, out);
-    if (st.regs.has(-7 - op)) st.acc = { e: st.regs.get(-7 - op), used: true };
+    if (op >= 3) st.acc = { e: this.regExpr(st, op), used: true };
+    else if (st.regs.has(-7 - op)) st.acc = { e: st.regs.get(-7 - op), used: true };
     return nextI;
   }
   if (BIN[n]) { const r = this.take(st); put(E.bin(BIN[n], R(o[0]), r)); return nextI; }
@@ -219,8 +224,8 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
       st.acc = { e: v, used: true };
       return nextI;
     }
-    case 'Inc': { const a = this.take(st); put(a.arrayEnd ? a : { ...E.bin('+', a, E.lit(1)), step: true }); return nextI; }
-    case 'Dec': { const a = this.take(st); put({ ...E.bin('-', a, E.lit(1)), step: true }); return nextI; }
+    case 'Inc': { const a = this.take(st); put(a.k === 'lit' && ['number', 'string'].includes(typeof a.v) && !/n$/.test(a.v) ? E.lit(Number(a.v) + 1) : a.arrayEnd ? a : { ...E.bin('+', a, E.lit(1)), step: true }); return nextI; }
+    case 'Dec': { const a = this.take(st); put(a.k === 'lit' && ['number', 'string'].includes(typeof a.v) && !/n$/.test(a.v) ? E.lit(Number(a.v) - 1) : { ...E.bin('-', a, E.lit(1)), step: true }); return nextI; }
     case 'Negate': { const a = this.take(st); put(E.un('-', a)); return nextI; }
     case 'BitwiseNot': { const a = this.take(st); put(E.un('~', a)); return nextI; }
     case 'ToBooleanLogicalNot': case 'LogicalNot': { const a = this.take(st); put((a.k === 'arr' && !a.elems.length) ? E.lit(false) : neg(a)); return nextI; }
@@ -232,7 +237,8 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
     case 'TestTypeOf': { const a = this.take(st); put(E.bin('===', E.un('typeof', a), E.lit(TYPEOF[o[0]] || 'object'))); return nextI; }
     case 'ToBoolean': { const a = st.acc && st.acc.e; if (a && a.k === 'arr' && !a.elems.length) { this.take(st); put(E.lit(true)); } return nextI; }
     case 'ToNumber': { const a = this.take(st); put(E.un('+', a)); return nextI; }
-    case 'ToNumeric': case 'ToName': return nextI;
+    case 'ToNumeric': { const a = this.take(st); put(a.k === 'lit' && ['number', 'string'].includes(typeof a.v) && !/n$/.test(a.v) ? E.lit(Number(a.v)) : { k: 'tonum', e: a }); return nextI; }
+    case 'ToName': return nextI;
     case 'ToString': { const a = this.take(st); put(E.tostr(a)); return nextI; }
     case 'ToObject': { const a = this.take(st); if (o[0] <= -7) this.setReg(st, o[0], a, out); st.acc = { e: a, used: true }; return nextI; }
     case 'GetSuperConstructor': {
@@ -268,13 +274,13 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
     case 'Construct': case 'ConstructWithSpread': {
       let args = this.regList(st, o[1], o[2], out);
       if (n === 'ConstructWithSpread' && args.length) args[args.length - 1] = E.spread(args[args.length - 1]);
-      this.take(st);
+      this.flush(st, out);
       put(E.new_(R(o[0]), args));
       return nextI;
     }
     case 'CallRuntime': case 'CallRuntimeForPair': {
       const args = this.regList(st, o[1], o[2], out);
-      this.take(st);
+      this.flush(st, out);
       const rt = this.runtimeName(o[0]);
       if (rt === 'DefineGetterPropertyUnchecked' || rt === 'DefineSetterPropertyUnchecked' || rt === 'DefineAccessorPropertyUnchecked') {
         this.flush(st, out);
@@ -289,6 +295,9 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
         else out.push({ t: 'expr', e: E.call(E.member(E.id('Object'), 'setPrototypeOf'), args) });
         return nextI;
       }
+      if (rt === 'CreatePrivateAccessors') { put({ k: 'accpair', fns: args.map(a => (a.k === 'fn' ? a : this.takeFn(a, out))).filter(Boolean) }); return nextI; }
+      if (rt === 'LoadPrivateGetter' || rt === 'LoadPrivateSetter') { put({ k: 'privacc', name: args[0].prop, setter: rt === 'LoadPrivateSetter' }); return nextI; }
+      if (rt === 'NewTypeError') { put(E.new_(E.id('TypeError'), [E.lit('invalid receiver for a private member of ' + (args[1]?.v ?? 'the class'))])); return nextI; }
       if (/^CreatePrivate/.test(rt || '')) { put({ k: 'raw', text: '/*private name*/' }); return nextI; }
       if (/^Throw/.test(rt || '')) {
         this.flush(st, out);
@@ -447,7 +456,10 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
     case 'CreateMappedArguments': case 'CreateUnmappedArguments': put(E.id('arguments')); return nextI;
     case 'CreateRestParameter': { const n = '__p' + this.paramNames.length; this.paramNames.push('...' + n); put(E.id(n)); return nextI; }
 
-    case 'ThrowReferenceErrorIfHole': case 'ThrowSuperNotCalledIfHole': case 'ThrowSuperAlreadyCalledIfNotHole': case 'ThrowIfNotSuperConstructor':
+    case 'ThrowReferenceErrorIfHole':
+      if (st.acc?.e.k === 'hole') { out.push({ t: 'throw', e: E.new_(E.id('ReferenceError'), [E.lit("Cannot access '" + this.poolv(o[0]).value + "' before initialization")]) }); return nextI; }
+      // falls through
+    case 'ThrowSuperNotCalledIfHole': case 'ThrowSuperAlreadyCalledIfNotHole': case 'ThrowIfNotSuperConstructor':
     case 'IncBlockCounter': case 'SetPendingMessage': case 'Wide': case 'ExtraWide': return nextI;
     case 'Debugger': out.push({ t: 'expr', e: E.raw('debugger') }); return nextI;
     case 'Return': { const e = this.take(st); out.push({ t: 'return', e: e.k === 'undef' ? null : e }); return nextI; }
@@ -492,7 +504,7 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
 
 P.defineProp = function (target, key, kexpr, v, out) {
   if (/^Class(MembersInit|StaticInit)$/.test(this.sfi.kind) && target.k === 'id' && target.name === 'this') {
-    if (kexpr?.k === 'id' && kexpr.name[0] === '.') return; // private-method brand
+    if (kexpr?.k === 'id' && kexpr.name[0] === '.' && !kexpr.computedField) return; // private-method brand
     if (kexpr?.k === 'id' && kexpr.name[0] === '#') { key = kexpr.name; kexpr = null; }
     out.push({ t: 'field', key: key ?? kexpr, e: v });
     return;
@@ -518,13 +530,20 @@ P.finishCall = function (callee, recv, args, spreadLast, st, out, nextI) {
     const cls = f?.k === 'fn' && f.info.kind === 'ClassStaticInit' && recv ? this.classOf(recv) : null;
     if (cls) { this.takeFn(callee, out); cls.info.staticInit = f.info; st.acc = null; return nextI; }
   }
-  this.take(st);
+  this.flush(st, out);
+  if (callee.k === 'privacc') { // obj.#accessor
+    const place = E.member(recv, callee.name);
+    if (!callee.setter) { this.put(st, place, out); return nextI; }
+    out.push({ t: 'expr', e: E.assign(place, args[0]) });
+    return nextI;
+  }
+  if (callee.slot && recv) { this.put(st, E.call(E.member(recv, callee.prop), spreadLast ? args.slice(0, -1).concat([E.spread(args[args.length - 1])]) : args), out); return nextI; }
   if (spreadLast && args.length) args = args.slice(0, -1).concat([E.spread(args[args.length - 1])]);
   let e;
   if (args[0]?.k === 'tmplobj') { this.put(st, { k: 'tagged', fn: callee, raw: args[0].raw, args: args.slice(1) }, out); return nextI; }
   const def = callee.k === 'id' ? this.tempDefs.get(callee.name) : callee;
   const shape = def && (def.k === 'member' || def.k === 'index') ? def : null;
-  if (!recv || recv.k === 'undef' || (recv.k === 'id' && recv.name === 'undefined')) e = E.call(callee, args);
+  if (!recv || recv.k === 'undef' || (recv.k === 'id' && recv.name === 'undefined')) e = { ...E.call(callee, args), bare: true };
   else if (shape && sameExpr(shape.obj, recv)) e = E.call(callee, args, callee === def ? undefined : recv); // printed as callee.call(recv) unless the member is inlined
   else e = E.call(E.member(callee, 'call'), [recv, ...args]);
   this.put(st, e, out);
@@ -542,6 +561,10 @@ P.declScope = function (sc, out, isFn, chain) {
   const by = {};
   sc.names.forEach((nm, i) => { if (nm && nm[0] !== '.' && nm[0] !== '#') (by[sc.modes[i] || 'let'] = by[sc.modes[i] || 'let'] || []).push(nm); });
   for (const k of Object.keys(by)) out.push({ t: 'decl', kind: k, names: by[k], fnScope: isFn });
+};
+P.privateMember = function (key, fn) {
+  fn.info.directive = false;
+  return { key, computed: false, static: /^Static/.test(fn.info.kind), fn };
 };
 P.buildClass = function (args, st, out) {
   const val = (a) => (a && a.k === 'id' && this.tempDefs.has(a.name)) ? this.tempDefs.get(a.name) : a;
@@ -607,6 +630,8 @@ P.buildClass = function (args, st, out) {
   scanComp(cb.obj.words[4 + cs], true);
   scanComp(cb.obj.words[7 + cs], false);
   methods.sort((a, b) => a.idx - b.idx);
+  methods.push(...(this.fieldKeys || []));
+  this.fieldKeys = null;
   const b = ctor.info.body;
   if (b.length && b[b.length - 1].t === 'return' && b[b.length - 1].e && b[b.length - 1].e.k === 'id' && b[b.length - 1].e.name === 'this') b.pop();
   const ctorIdx = args[1] && args[1].k === 'id' ? out.findIndex(s => s.t === 'var' && s.name === args[1].name) : -1;
@@ -631,9 +656,10 @@ P.buildClass = function (args, st, out) {
     out.splice(ctorIdx + 1);
   }
   if (/^Default/.test(ctor.info.kind)) { ctor.info.body = []; ctor.info.params = []; }
-  for (const f of this.privateFns || []) methods.push({ key: f.key, computed: false, static: false, fn: f.fn });
+  for (const f of this.privateFns || []) methods.push(this.privateMember(f.key, f.fn));
   this.privateFns = null;
-  for (const f of [ctor, ...methods.map(m => m.fn)]) f.info.directive = false; // class code is always strict
+  for (const f of [ctor, ...methods.map(m => m.fn).filter(Boolean)]) f.info.directive = false; // class code is always strict
+  this.builtClass = { scope: st.chain[0], info: ctor.info };
   ctor.info.isClass = true;
   ctor.info.superClass = sup;
   ctor.info.methods = methods;

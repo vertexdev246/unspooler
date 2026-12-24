@@ -211,16 +211,16 @@ P.doCond = function (ins, i, end, st, out, loop, ifctx) {
 
   const Jexpr = this.jumpExpr(ins, st);
   const cont = neg(Jexpr);
+  if (kind === 'T' && Jexpr.k === 'bin' && Jexpr.op === '===') {
+    const r = this.trySwitch(ins, i, Jexpr, st, out, loop, end);
+    if (r !== null) return r;
+  }
   { const cf = this.constCond(cont); if (cf === true) { st.acc = st.tested; return i + 1; } if (cf === false) return this.idxAt(t); }
 
   if (ifctx && t === ifctx.target && out.length === ifctx.start && (kind === 'F' || kind === 'nnull' || kind === 'nundef')) {
     ifctx.cond = E.logic('&&', ifctx.cond, cont);
     st.acc = st.tested;
     return i + 1;
-  }
-  if (kind === 'T' && Jexpr.k === 'bin' && Jexpr.op === '===') {
-    const r = this.trySwitch(ins, i, Jexpr, st, out, loop, end);
-    if (r !== null) return r;
   }
   if (kind === 'F' && this.insns[i - 2]?.name === 'TestTypeOf') {
     const r = this.trySmiSwitch(ins, i, Jexpr, st, out, loop, end);
@@ -382,6 +382,21 @@ P.buildIf = function (cond, thenStartOrIdx, t, st, out, loop, resumeIdx, merged,
   st.acc = null;
   return this.idxAt(hasElse ? elseEnd : t);
 };
+/** `e` with the temps computed by `stmts` written in place, or null when that would change what runs. */
+function foldTemps(e, stmts) {
+  if (!stmts.every(s => s.t === 'var' && s.kind === 'const' && !s.destruct)) return null;
+  const defs = new Map(stmts.map(s => [s.name, s.e])), used = new Map();
+  const sub = (x) => {
+    if (!x || typeof x !== 'object' || x.k === 'fn') return x;
+    if (x.k === 'id' && defs.has(x.name)) { used.set(x.name, (used.get(x.name) || 0) + 1); return sub(defs.get(x.name)); }
+    if (Array.isArray(x)) return x.map(sub);
+    return Object.fromEntries(Object.entries(x).map(([k, v]) => [k, sub(v)]));
+  };
+  const r = sub(e);
+  for (const s of stmts) if (hasEffect(s.e) && used.get(s.name) !== 1) return null;
+  if (r.k === 'call' && r.recv && r.fn.k === 'member' && JSON.stringify(r.recv) === JSON.stringify(r.fn.obj)) delete r.recv;
+  return r;
+}
 P.trySwitch = function (ins, i, Jexpr, st, out, loop, end) {
   // the discriminant may be copied to a register between the first test and its jump
   let p = i - 1;
@@ -395,11 +410,13 @@ P.trySwitch = function (ins, i, Jexpr, st, out, loop, end) {
   for (;;) {
     const s2 = this.clone(st); s2.acc = null; const tmp = [];
     let k = j;
-    while (this.insns[k] && k < j + 6 && /^(Lda|GetNamedProperty|Star|ThrowReferenceErrorIfHole)/.test(this.insns[k].name)) k = this.step(this.insns[k], k, end, s2, tmp, loop);
+    const isCaseTest = (x, jump) => x.name === prev.name && tags.has(x.ops[0]) && /^JumpIf(ToBoolean)?True(Constant)?$/.test(jump?.name);
+    while (this.insns[k] && k < j + 24 && !this.isJumpIns(this.insns[k]) && !isCaseTest(this.insns[k], this.insns[k + 1]) && !/^(Return|Throw|ReThrow|SuspendGenerator)$/.test(this.insns[k].name)) k = this.step(this.insns[k], k, end, s2, tmp, loop);
     const b = this.insns[k], c = this.insns[k + 1];
-    if (!(k > j && b && c && b.name === prev.name && tags.has(b.ops[0]) && /^JumpIf(ToBoolean)?True(Constant)?$/.test(c.name))) break;
-    if (!s2.acc || tmp.length) return null;
-    cases.push({ test: s2.acc.e, L: this.jt(c) });
+    if (!(k > j && b && c && isCaseTest(b, c))) break;
+    const test = s2.acc && foldTemps(s2.acc.e, tmp);
+    if (!test) return null;
+    cases.push({ test, L: this.jt(c) });
     j = k + 2;
   }
   const dj = this.insns[j];
@@ -424,7 +441,7 @@ P.emitSwitch = function (disc, cases, D, st, out, loop, end) {
   const starts = [...new Set([...cases.map(c => c.L), D])].sort((x, y) => x - y);
   const last = starts[starts.length - 1];
   // `break` is the nearest jump from an earlier clause past the start of the last one
-  let Lend = Infinity;
+  let Lend = Infinity, past = Infinity;
   for (const x of this.insns) {
     if (x.off < starts[0] || x.off >= last || !this.isJumpIns(x)) continue;
     const t = this.jt(x);
@@ -432,8 +449,10 @@ P.emitSwitch = function (disc, cases, D, st, out, loop, end) {
     let leaves = false;
     for (let l = loop; l; l = l.parent) if (t === l.exit || t === l.exit2 || t === l.cont) leaves = true;
     if (this.finStack?.some(f => f.fb === t || f.fb2 === t)) leaves = true;
-    if (!leaves) Lend = Math.min(Lend, t);
+    if (leaves) continue;
+    if (t > last) past = Math.min(past, t); else Lend = t; // a jump to the last clause may only be falling into it
   }
+  if (past !== Infinity) Lend = past;
   // no clause breaks: whatever follows the default entry simply continues after the switch
   if (Lend === Infinity) { if (D !== last) return null; Lend = D; }
   this.flush(st, out);

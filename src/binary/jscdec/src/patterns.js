@@ -16,6 +16,7 @@ const RUNTIME_V124 = {
   43: 'DefineClass', 206: 'ThrowIteratorResultNotAnObject', 209: 'ThrowPatternAssignmentNonCoercible',
   214: 'ThrowSymbolAsyncIteratorInvalid', 216: 'ThrowThrowMethodMissing', 252: 'DefineAccessorPropertyUnchecked',
   254: 'DefineGetterPropertyUnchecked', 255: 'DefineSetterPropertyUnchecked', 267: 'InternalSetPrototype',
+  185: 'NewTypeError', 251: 'CreatePrivateAccessors', 274: 'LoadPrivateGetter', 275: 'LoadPrivateSetter',
   405: 'CreatePrivateNameSymbol', 406: 'CreatePrivateBrandSymbol',
 };
 P.runtimeName = function (id) { return this.prog.retCode === 0xae ? RUNTIME_V124[id] : undefined; };
@@ -31,6 +32,8 @@ P.isStable = function (e) {
   if (!e) return true;
   switch (e.k) {
     case 'lit': case 'undef': case 'fn': case 'raw': case 'regexp': return true;
+    case 'privacc': return true;
+    case 'member': return !!e.slot;
     case 'id': return TEMP.test(e.name) && !this.mutable.has(e.name);
     case 'arr': return e.elems.every(x => this.isStable(x?.k === 'spread' ? x.e : x));
     case 'obj': return e.props.every(p => this.isStable(p.value) && (!p.computed || this.isStable(p.key)));
@@ -226,10 +229,13 @@ P.matchYieldStar = function (i, iterable, st, out) {
 /** `for await (x of iterable)` and `yield* iterable` in an async generator: fetch the async iterator, or wrap the sync one. */
 P.matchAsyncIteration = function (i, reg, st, out) {
   const q = this.insns;
-  if (!/^JumpIfUndefinedOrNull/.test(q[i + 1]?.name)) return null;
-  const sync = this.at.get(this.jt(q[i + 1]));
+  let test = i + 1;
+  while (q[test]?.name === 'Mov') test++;
+  if (!/^JumpIfUndefinedOrNull/.test(q[test]?.name)) return null;
+  const sync = this.at.get(this.jt(q[test]));
   const wrap = q.findIndex((x, k) => k > sync && k < sync + 8 && x.name === 'InvokeIntrinsic' && x.ops[0] === 17);
-  if (wrap < 0 || !(q[sync]?.name === 'GetNamedProperty' && q[sync].ops[0] === reg && this.poolv(q[sync].ops[1]).value === 'Symbol.iterator')) return null;
+  if (wrap < 0 || !(q[sync]?.name === 'GetNamedProperty' && this.poolv(q[sync].ops[1]).value === 'Symbol.iterator')) return null;
+  for (let k = i + 1; k < test; k++) this.step(q[k], k, q[test].off, st, out, null);
   const iterable = this.readReg(st, reg, out);
   const star = this.matchYieldStar(wrap, iterable, st, out);
   if (star !== null) return star;

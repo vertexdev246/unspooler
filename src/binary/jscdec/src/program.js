@@ -274,6 +274,7 @@ class Program {
             handlers: bo.words[4].t === 'obj' ? this.h.objs[bo.words[4].id] : null,
             srcpos: bo.words[3].t === 'obj' ? this.h.objs[bo.words[3].id] : null,
             frameSize: bo.words[6].lo,
+            newTarget: this.retCode === 0xae ? bo.words[7].lo | 0 : 0, // register holding new.target, or 0
             params: (rawP >= 8 && (rawP & 7) === 0) ? (rawP >> 3) : rawP,
           };
         }

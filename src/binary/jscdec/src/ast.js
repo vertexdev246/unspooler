@@ -80,12 +80,18 @@ function expr(e, ind = '') {
       return callee(e, ind) + (e.opt ? '?.' : '') + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
     case 'new': return 'new ' + paren(e.fn, 19, ind) + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
     case 'bin': case 'logic': {
+      if (e.step) return '(n => ' + e.op + e.op + 'n)(' + expr(e.l, ind) + ')'; // ++ on a value that may be a string or bigint
+      if (e.op === '??' || e.op === '&&' || e.op === '||') {
+        const mixed = (x) => x.k === 'logic' && (x.op === '??') !== (e.op === '??');
+        if (mixed(e.l) || mixed(e.r)) return [e.l, e.r].map(x => (mixed(x) || prec(x) <= PREC[e.op] && !(x === e.l && x.op === e.op) ? '(' + expr(x, ind) + ')' : expr(x, ind))).join(' ' + e.op + ' ');
+      }
       const p = PREC[e.op] || 10;
       const left = e.op === '**' ? paren(e.l, p + 1, ind) : paren(e.l, p, ind);
       const assoc = (e.op === '&&' || e.op === '||') && e.r.k === 'logic' && e.r.op === e.op;
       const right = e.op === '**' || assoc ? paren(e.r, p, ind) : paren(e.r, p + 1, ind);
       return left + ' ' + e.op + ' ' + right;
     }
+    case 'tonum': return '(n => n++)(' + expr(e.e, ind) + ')'; // ToNumeric keeps bigints, unlike unary +
     case 'un': return e.post ? paren(e.e, 16, ind) + e.op : (e.op.length > 1 && /[a-z]/.test(e.op) ? e.op + ' ' : e.op) + paren(e.e, 15, ind);
     case 'cond': return paren(e.c, 4, ind) + ' ? ' + paren(e.a, 2, ind) + ' : ' + paren(e.b, 2, ind);
     case 'assign': return expr(e.target, ind) + ' ' + e.op + ' ' + paren(e.value, 2, ind);
@@ -107,6 +113,7 @@ function expr(e, ind = '') {
 function callee(e, ind) {
   const f = e.fn;
   if (f.k === 'member' || f.k === 'index') {
+    if (e.bare && !e.recv && !(f.obj.k === 'id' && f.obj.name === 'super')) return '(0, ' + expr(f, ind) + ')'; // called without a receiver
     return expr(f, ind);
   }
   if (f.k === 'fn') return '(' + expr(f, ind) + ')';
@@ -130,7 +137,7 @@ function fnExpr(info, ind) {
   if (info.arrow) {
     const ps = info.params.length === 1 && ID.test(info.params[0]) && !info.defs?.[0] ? info.params[0] : '(' + plist(info, ind) + ')';
     const b = info.body;
-    if (!info.directive && b.length === 1 && b[0].t === 'return' && b[0].e && b[0].e.k !== 'obj') return pre + ps + ' => ' + paren(b[0].e, 3, ind);
+    if (!info.directive && b.length === 1 && b[0].t === 'return' && b[0].e && b[0].e.k !== 'obj') { const v = paren(b[0].e, 3, ind); return pre + ps + ' => ' + (v[0] === '{' ? '(' + v + ')' : v); }
     return pre + ps + ' => ' + fnBlock(info, ind);
   }
   if (info.isClass) return classExpr(info, ind);
@@ -140,13 +147,14 @@ function fnExpr(info, ind) {
   return pre + 'function' + (info.generator ? '*' : '') + (named ? ' ' + info.name : '') + tail;
 }
 /** The initialiser function V8 makes out of a class's fields and static blocks, as class members again. */
-function fieldLines(init, isStatic, ind) {
+function fieldLines(init, isStatic, ind, names) {
   const lines = [], pre = ind + (isStatic ? 'static ' : '');
   let pending = [];
   const flushBlock = () => { if (pending.length) lines.push(pre + block(pending, ind)); pending = []; };
   for (const s of init.body) {
     if (s.t !== 'field') { pending.push(s); continue; }
-    const key = typeof s.key !== 'string' ? '[' + expr(s.key, ind) + ']' : s.key[0] === '#' ? s.key : propKey(s.key);
+    const computed = s.key.computedField ? names?.find(m => m.field === s.key.name)?.key ?? s.key : s.key;
+    const key = typeof s.key !== 'string' ? '[' + expr(computed, ind) + ']' : s.key[0] === '#' ? s.key : propKey(s.key);
     let value = paren(s.e, 2, ind);
     if (isStatic) flushBlock();
     else if (pending.length) { value = '(() => ' + block([...pending, { t: 'return', e: s.e }], ind) + ')()'; pending = []; }
@@ -162,8 +170,9 @@ function classExpr(info, ind) {
   if (!/^Default/.test(info.kind) && (info.body.length || info.params.length)) {
     lines.push(i2 + 'constructor(' + plist(info, ind) + ') ' + block(info.body, i2));
   }
-  if (info.fieldsInit) lines.push(...fieldLines(info.fieldsInit, false, i2));
+  if (info.fieldsInit) lines.push(...fieldLines(info.fieldsInit, false, i2, info.methods));
   for (const m of info.methods || []) {
+    if (!m.fn) continue; // a computed field name, printed with its field
     const fn = m.fn.info;
     const st = m.static ? 'static ' : '';
     const as = fn.async ? 'async ' : '';
@@ -172,7 +181,7 @@ function classExpr(info, ind) {
     const k = m.computed ? '[' + expr(m.key, i2) + ']' : (m.key[0] === '#' ? m.key : propKey(m.key));
     lines.push(i2 + st + gs + as + gn + k + '(' + plist(fn, i2) + ') ' + block(fn.body, i2));
   }
-  if (info.staticInit) lines.push(...fieldLines(info.staticInit, true, i2));
+  if (info.staticInit) lines.push(...fieldLines(info.staticInit, true, i2, info.methods));
   return 'class' + (info.name ? ' ' + info.name : '') + ext + ' {\n' + lines.join('\n') + '\n' + ind + '}';
 }
 
@@ -189,7 +198,7 @@ function block(stmts, ind = '') {
 function stmt(s, ind) {
   const e = (x) => expr(x, ind);
   switch (s.t) {
-    case 'expr': return ind + e(s.e) + ';';
+    case 'expr': { const v = e(s.e); return ind + (/^(\{|(async )?function\b|class\b|let\s*\[)/.test(v) ? '(' + v + ')' : v) + ';'; }
     case 'var':
       if (s.e && s.e.k === 'fn' && s.e.info.isClass && (!s.e.info.name || s.e.info.name === s.name) && ID.test(s.name)) {
         s.e.info.name = s.name;
@@ -212,7 +221,7 @@ function stmt(s, ind) {
     }
     case 'while': return ind + (s.label ? s.label + ': ' : '') + 'while (' + e(s.c) + ') ' + block(s.body, ind);
     case 'dowhile': return ind + (s.label ? s.label + ': ' : '') + 'do ' + block(s.body, ind) + ' while (' + e(s.c) + ');';
-    case 'for': return ind + (s.label ? s.label + ': ' : '') + 'for (' + (s.init || '') + '; ' + (s.c ? e(s.c) : '') + '; ' + (s.update || '') + ') ' + block(s.body, ind);
+    case 'for': return ind + (s.label ? s.label + ': ' : '') + 'for (' + (s.init ? 'let ' + s.init.name + ' = ' + paren(s.init.e, 2, ind) : '') + '; ' + (s.c ? e(s.c) : '') + '; ' + (s.update ? e(s.update) : '') + ') ' + block(s.body, ind);
     case 'forin': return ind + (s.label ? s.label + ': ' : '') + 'for ' + (s.isAwait ? 'await ' : '') + '(' + s.decl + ' ' + (s.pat ? patStr(s, ind) : s.name) + ' ' + (s.of ? 'of' : 'in') + ' ' + e(s.e) + ') ' + block(s.body, ind);
     case 'try': {
       let o = ind + 'try ' + block(s.body, ind);
