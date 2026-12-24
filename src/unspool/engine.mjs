@@ -7,6 +7,7 @@
 import { deobfuscate, renameCode, looksNatural, parse, generate } from "../deobf.mjs";
 import { detectObfuscator } from "../detect.mjs";
 import { devirtualizeScopeVm } from "../scopevm/index.mjs";
+import { devirtualizeStackVm } from "../pe/index.mjs";
 import { unwrapEncoding } from "../extra/encodings.mjs";
 import { loadSandbox, sameBehaviour } from "./sandbox.mjs";
 import { unpackDynamic, execute, mayGenerateCode } from "./unpack.mjs";
@@ -58,6 +59,24 @@ function losesProgram(before, runAfter) {
   return !before.events.some((e) => after.has(e));
 }
 
+/** what an interpreter does for itself: watchdog timers, and exporting itself at the end */
+const RUNTIME_TIMER = /^set(Timeout|Interval)\(fn\b/;
+const RUNTIME_EXPORT = "module.exports = [function]";
+
+/**
+ * The events of an interpreter's run that the lifted program no longer has,
+ * or null if they are not all the interpreter's own.
+ */
+function runtimeEvents(before, after) {
+  const dropped = [];
+  let i = 0;
+  before.forEach((e, at) => {
+    if (e === after[i]) i++;
+    else dropped.push(at === before.length - 1 && e === RUNTIME_EXPORT ? e : RUNTIME_TIMER.test(e) ? e : null);
+  });
+  return i === after.length && !dropped.includes(null) ? dropped : null;
+}
+
 const clean = (code) => generate(parse(code));
 
 /**
@@ -75,6 +94,8 @@ export async function unspool(input, options = {}) {
   let vmFailure = null;
   let vmGaveUp = false; // hit its limit once; later iterations would only hit it again
   let scopeVmFailure = null;
+  let stackVmFailure = null;
+  let stackVmTime = limits.vmTimeMs; // what all attempts together may take
   const QuickJS = await loadSandbox();
   const onStep = options.onStep || (() => {});
 
@@ -132,6 +153,56 @@ export async function unspool(input, options = {}) {
     detected ||= detectObfuscator(code).best?.id ?? null;
 
     // 1. virtual machine: recover the program from its bytecode
+    if (ast) {
+      const r = devirtualizeScopeVm(code, { QuickJS });
+      if (r.stats.ok && accept(r.code)) {
+        record("Devirtualize bytecode", "vm", `a stack machine that runs ${r.stats.instructions} bytecode instructions was found; what each opcode does was read from its handler and the bytecode was lifted back to JavaScript`, code, r.code);
+        code = r.code;
+        disassembly ||= r.disassembly;
+        notes.push(...r.notes);
+        scopeVmFailure = null;
+        recovered = legacyDirty = true; // names are stored in the bytecode
+        continue;
+      }
+      // later iterations see a rewritten interpreter, so the first reason counts
+      if (r.notes.length && !r.stats.ok) {
+        scopeVmFailure ||= r.notes;
+        disassembly ||= r.disassembly || null;
+      }
+    }
+
+    // any other interpreter: specialize it to its bytecode
+    if (ast && stackVmTime > 0) {
+      const from = Date.now();
+      const r = devirtualizeStackVm(code, { deadline: Math.min(started + limits.timeMs, from + stackVmTime) });
+      stackVmTime -= Date.now() - from;
+      if (r.stats.ok && r.code !== code) {
+        const before = run(code);
+        const after = run(r.code);
+        // a run that was cut short can only vouch for what it got to do
+        const cut = before.timedOut || !!before.error;
+        const dropped = after.timedOut && !before.timedOut ? null : runtimeEvents(before.events, cut ? after.events.slice(0, before.events.length) : after.events);
+        if (r.stats.doubtful && (cut || !dropped || !after.events.length)) {
+          // an ordinary loop
+        } else if (!dropped) {
+          stackVmFailure ||= ["VM devirtualization: the lifted program behaved differently in the sandbox and was discarded"];
+          stackVmTime = 0;
+        } else if (accept(r.code)) {
+          record("Devirtualize bytecode", "vm", `an interpreter was found and run symbolically over its bytecode, which leaves the program it was running${cut || !before.events.length ? "" : "; behaviour unchanged in the sandbox"}`, code, r.code);
+          code = r.code;
+          notes.push(...r.notes);
+          if (cut || !before.events.length) notes.push("the original showed too little in the sandbox to verify the lifted program against it");
+          if (dropped.some((e) => e.startsWith("module"))) notes.push("the interpreter's own `module.exports` was dropped with it");
+          if (dropped.some((e) => e.startsWith("set"))) notes.push("the interpreter's own timers, which watch for debuggers, were dropped with it");
+          stackVmFailure = null;
+          stackVmTime = 0;
+          recovered = legacyDirty = true;
+          continue;
+        }
+      } else if (r.notes.length) stackVmFailure ||= r.notes;
+    }
+
+    // js-confuser's register machine, which has a lifter of its own
     if (vmModule && ast && !vmGaveUp && vmModule.isJsConfuserVm(code)) {
       try {
         const r = vmModule.devirtualize(code, { rename: false, deadline: Math.min(started + limits.timeMs, Date.now() + limits.vmTimeMs) });
@@ -149,24 +220,6 @@ export async function unspool(input, options = {}) {
         }
       } catch (e) {
         errors.push(`vm: ${e.message}`);
-      }
-    }
-
-    if (ast) {
-      const r = devirtualizeScopeVm(code, { QuickJS });
-      if (r.stats.ok && accept(r.code)) {
-        record("Devirtualize bytecode", "vm", `a stack machine that runs ${r.stats.instructions} bytecode instructions was found; what each opcode does was read from its handler and the bytecode was lifted back to JavaScript`, code, r.code);
-        code = r.code;
-        disassembly ||= r.disassembly;
-        notes.push(...r.notes);
-        scopeVmFailure = null;
-        recovered = legacyDirty = true; // names are stored in the bytecode
-        continue;
-      }
-      // later iterations see a rewritten interpreter, so the first reason counts
-      if (r.notes.length && !r.stats.ok) {
-        scopeVmFailure ||= r.notes;
-        disassembly ||= r.disassembly || null;
       }
     }
 
@@ -312,6 +365,9 @@ export async function unspool(input, options = {}) {
   if (scopeVmFailure) {
     residual.push("a virtual machine could not be lifted");
     notes.push(...scopeVmFailure);
+  } else if (stackVmFailure && (detected || steps.length)) {
+    residual.push("a virtual machine could not be lifted");
+    notes.push(...stackVmFailure);
   }
   let trace = null;
   if (options.trace === true || (options.trace !== false && residual.length)) {

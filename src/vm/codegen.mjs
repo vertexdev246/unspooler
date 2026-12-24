@@ -22,6 +22,12 @@ export class CodeGen {
 
   name(v) {
     if (v.isArguments) return "arguments";
+    if (!v.name && v.hint && !RESERVED.has(v.hint)) {
+      let name = v.hint;
+      for (let n = 2; this.taken.has(name); n++) name = `${v.hint}_${n}`;
+      this.taken.add(name);
+      v.name = name;
+    }
     if (!v.name) v.name = this.fresh(v.param >= 0 ? "p" : v.holdsFunction ? "f" : "v");
     return v.name;
   }

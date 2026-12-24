@@ -142,8 +142,45 @@ function resolveFunction(binding, depth = 0) {
   return null;
 }
 
+/** `var n = decoder; … n(1)` -> `decoder(1)`: local aliases reuse the same few names */
+function unalias(root) {
+  let changed = false;
+  root.traverse({
+    CallExpression(p) {
+      const { callee, arguments: args } = p.node;
+      if (!t.isIdentifier(callee) || !args.length || !args.every(constantArg)) return;
+      let binding = p.scope.getBinding(callee.name);
+      const first = binding;
+      for (let depth = 0; binding && depth < 8; depth++) {
+        const d = binding.path;
+        if (!d.isVariableDeclarator() || !t.isIdentifier(d.node.id) || !t.isIdentifier(d.node.init) || binding.constantViolations.length) break;
+        binding = d.scope.getBinding(d.node.init.name);
+      }
+      if (!binding || binding === first || !binding.path.isFunctionDeclaration() || binding.constantViolations.length) return;
+      const { name } = binding.identifier;
+      if (p.scope.getBinding(name) !== binding) return;
+      p.node.callee = t.identifier(name);
+      changed = true;
+    },
+  });
+  return changed;
+}
+
+/** `var a = f, b = {…};` -> one statement each, so that each can be taken alone */
+function splitDeclarations(root) {
+  root.traverse({
+    VariableDeclaration(p) {
+      if (p.node.declarations.length < 2 || !isStatementInList(p)) return;
+      p.replaceWithMultiple(p.node.declarations.map((d) => t.variableDeclaration(p.node.kind, [d])));
+    },
+  });
+}
+
 export function inlineDecoders(ast, { QuickJS, isMachineName }) {
-  const root = programPath(ast);
+  let root = programPath(ast);
+  splitDeclarations(root);
+  root = programPath(ast, true);
+  if (unalias(root)) root = programPath(ast, true);
   const closures = new Map();
   const sites = [];
   root.traverse({

@@ -150,6 +150,11 @@ const PRELUDE = String.raw`
     };
   };
 
+  // obfuscator.io's "self defending" check hangs in this pattern once the code
+  // has line breaks, and ignores the result; on one-line code it finds 0
+  var search = Function.prototype.call.bind(String.prototype.search);
+  String.prototype.search = function (p) { return S(p) === "(((.+)+)+)+$" ? 0 : search(this, p); };
+
   // code generation hooks
   var noop = function () {};
   function hookCtor(Real) {

@@ -333,13 +333,13 @@ function count(fns) {
 }
 
 /** constants and copies of values that never change are used directly */
-function propagateCopies(fns) {
+export function propagateCopies(fns) {
   const { defs } = count(fns);
   const to = new Map();
   for (const fn of fns) for (const b of fn.cfg.blocks.values()) for (const s of b.stmts) {
     if (s.t !== "set" || s.dst.keep || s.dst.entryReached || defs.get(s.dst) !== 1) continue;
     const v = s.val;
-    if (!(v instanceof Sym) || v.k === "this" || v.k === "var" && !v.v.keep && !v.v.entryReached && defs.get(v.v) === 1) to.set(s.dst, v);
+    if (!(v instanceof Sym) || v.k === "this" || v.k === "var" && (v.v.stable || !v.v.keep && !v.v.entryReached && defs.get(v.v) === 1)) to.set(s.dst, v);
   }
   if (!to.size) return false;
   let changed = false;
