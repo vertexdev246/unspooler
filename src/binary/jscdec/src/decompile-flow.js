@@ -287,6 +287,14 @@ P.doCond = function (ins, i, end, st, out, loop, ifctx) {
     const ch = this.chainCond(ins, i, Jexpr, st, loop);
     if (ch) {
       st.regs = new Map(ch.regs);
+      for (let l = loop; l; l = l.parent) {
+        if (ch.E !== l.exit && ch.E !== l.exit2) continue;
+        out.push({ t: 'if', c: neg(ch.cond), a: [{ t: 'break', label: l === loop ? null : this.labelFor(l) }], b: null });
+        st.acc = null;
+        return ch.resume;
+      }
+      const jump = this.insns[this.idxAt(ch.E) - 1];
+      if (jump && this.isUncond(jump) && jump.off >= ch.B && this.jt(jump) > ch.E && this.accLive(this.jt(jump))) return this.ternary(ins, i, ch.E, jump, null, ch.cond, st, out, loop, ch.B);
       return this.buildIf(ch.cond, ch.B, ch.E, st, out, loop, ch.resume, false, end);
     }
   }
@@ -426,6 +434,7 @@ function foldTemps(e, stmts) {
   if (r.k === 'call' && r.recv && r.fn.k === 'member' && JSON.stringify(r.recv) === JSON.stringify(r.fn.obj)) delete r.recv;
   return r;
 }
+P.foldTemps = foldTemps;
 P.trySwitch = function (ins, i, Jexpr, st, out, loop, end) {
   // the discriminant may be copied to a register between the first test and its jump
   let p = i - 1;
@@ -521,11 +530,11 @@ P.isLoopTarget = function (off, loop) {
   return false;
 };
 
-P.ternary = function (ins, i, t, last, Jexpr, cont, st, out, loop) {
+P.ternary = function (ins, i, t, last, Jexpr, cont, st, out, loop, start = ins.off + ins.len) {
   const u = this.jt(last);
   const stF = this.clone(st); stF.acc = st.tested || null; const oF = [];
   const stJ = this.clone(st); stJ.acc = null; const oJ = [];
-  this.walk(ins.off + ins.len, last.off, stF, oF, loop);
+  this.walk(start, last.off, stF, oF, loop);
   this.walk(t, u, stJ, oJ, loop);
   this.flush(st, out);
   const mF = [], mJ = [];

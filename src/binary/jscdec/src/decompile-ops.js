@@ -241,7 +241,7 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
       this.materialize(st, out);
       const arr = RAW(o[0]), idx = R(o[1]);
       const v = this.pin(this.share(st, this.take(st), out), out);
-      if (idx.arrayEnd) { if (arr.k === 'arr') arr.elems.push(v); else out.push({ t: 'expr', e: E.call(E.member(arr, 'push'), [v]) }); }
+      if (idx.arrayEnd) { if (arr.k === 'arr') arr.elems.push(v); else if (!this.appendTo(arr, v, out)) out.push({ t: 'expr', e: E.call(E.member(arr, 'push'), [v]) }); }
       else if (arr.k === 'arr' && idx.k === 'lit') { while (arr.elems.length < idx.v) arr.elems.push(null); arr.elems[idx.v] = v; }
       else out.push({ t: 'expr', e: E.assign(E.index(arr, idx), v) });
       st.acc = { e: v, used: true };
@@ -340,10 +340,10 @@ P.step = function (ins, i, end, st, out, loop, ifctx) {
     case 'CallJSRuntime': {
       const args = this.regList(st, o[1], o[2], out);
       if (this.prog.retCode === 0xae && o[0] === 8) { // reflect_apply
-        return this.finishCall(args[0], args[1], args[2].k === 'arr' ? args[2].elems : [E.spread(args[2])], false, st, out, nextI);
+        return this.finishCall(args[0], args[1], this.takeArray(args[2], out)?.elems ?? [E.spread(args[2])], false, st, out, nextI);
       }
       if (this.prog.retCode === 0xae && o[0] === 9) { // reflect_construct
-        const list = args[1].k === 'arr' ? args[1].elems : [E.spread(args[1])];
+        const list = this.takeArray(args[1], out)?.elems ?? [E.spread(args[1])];
         put(args[0].k === 'id' && args[0].name === 'super' ? E.call(args[0], list) : args[2] === undefined || sameExpr(args[0], args[2]) ? E.new_(args[0], list) : E.call(E.member(E.id('Reflect'), 'construct'), args));
         return nextI;
       }
@@ -520,7 +520,7 @@ P.superCall = function (i, end, st, out, loop) {
   let args;
   if (viaReflect(q[call])) {
     const list = this.regExpr(st, q[call].ops[1] - 1);
-    args = list.k === 'arr' ? list.elems : [E.spread(list)];
+    args = this.takeArray(list, out)?.elems ?? [E.spread(list)];
   } else {
     args = this.regList(st, q[call].ops[1], q[call].ops[2]);
     if (q[call].name === 'ConstructWithSpread') args.push(E.spread(args.pop()));
@@ -551,6 +551,7 @@ P.defineProp = function (target, key, kexpr, v, out) {
     } else obj.props.push({ key: kexpr, value: v, kind: 'init', computed: true });
     return;
   }
+  if (this.appendProp(target, key, key === null ? kexpr : null, v, out)) return;
   out.push({ t: 'expr', e: E.call(E.member(E.id('Object'), 'defineProperty'), [target, key !== null ? E.lit(key) : kexpr, E.obj([{ key: 'value', value: v, kind: 'init' }, { key: 'enumerable', value: E.lit(true), kind: 'init' }, { key: 'writable', value: E.lit(true), kind: 'init' }, { key: 'configurable', value: E.lit(true), kind: 'init' }])]) });
 };
 P.finishCall = function (callee, recv, args, spreadLast, st, out, nextI) {

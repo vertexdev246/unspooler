@@ -211,9 +211,9 @@ function foldOptionalChaining(body) {
     if (expr.k === 'member' && same(expr.obj, target)) return { ...expr, opt: true };
     if (expr.k === 'index' && same(expr.obj, target)) return { ...expr, opt: true };
     if (expr.k === 'call' && same(expr.fn, target)) return { ...expr, opt: true };
-    if (expr.k === 'member') { const sub = attachOpt(expr.obj, target); if (sub !== expr.obj) return { ...expr, obj: sub }; }
-    if (expr.k === 'index') { const sub = attachOpt(expr.obj, target); if (sub !== expr.obj) return { ...expr, obj: sub }; }
-    if (expr.k === 'call') { const sub = attachOpt(expr.fn, target); if (sub !== expr.fn) return { ...expr, fn: sub }; }
+    if (expr.k === 'member') { const sub = attachOpt(expr.obj, target); if (sub && sub !== expr.obj) return { ...expr, obj: sub }; }
+    if (expr.k === 'index') { const sub = attachOpt(expr.obj, target); if (sub && sub !== expr.obj) return { ...expr, obj: sub }; }
+    if (expr.k === 'call') { const sub = attachOpt(expr.fn, target); if (sub && sub !== expr.fn) return { ...expr, fn: sub }; }
     return null;
   };
   eachExprDeep(body, (o, k) => {
@@ -240,7 +240,7 @@ function hasEff(e) {
 }
 function reachableFirst(e, T, st) {
   if (st.found || st.bad) return;
-  if (e.k === 'id' && e.name === T) { st.found = true; if (st.seenEffect || st.cond) st.bad = true; return; }
+  if (e.k === 'id' && e.name === T) { st.found = true; if (st.seenEffect || st.cond || (st.impure && st.seenRead)) st.bad = true; return; }
   if (e.k === 'fn') return;
   if (e.k === 'logic') {
     reachableFirst(e.l, T, st);
@@ -251,11 +251,14 @@ function reachableFirst(e, T, st) {
   } else if (e.k === 'assign') {
     if (e.target.k === 'member') reachableFirst(e.target.obj, T, st);
     else if (e.target.k === 'index') { reachableFirst(e.target.obj, T, st); reachableFirst(e.target.key, T, st); }
+    if (e.op !== '=') st.seenRead = true;
     reachableFirst(e.value, T, st);
   } else {
     for (const [, c] of kids(e)) reachableFirst(c, T, st);
   }
-  if (!st.found && (EFFECT.has(e.k) || (e.k === 'un' && e.op === 'delete'))) st.seenEffect = true;
+  if (!st.found && (EFFECT.has(e.k) || (e.k === 'un' && ['delete', '++', '--'].includes(e.op)))) st.seenEffect = true;
+  // `total + await x` reads total too early if the await came first
+  if (!st.found && (e.k === 'member' || e.k === 'index' || (e.k === 'id' && !['this', 'super'].includes(e.name) && !(isTemp(e.name) && !(st.writes.get(e.name) > 0))))) st.seenRead = true;
 }
 /** Reads something a call or assignment could change, so it cannot move past one. */
 function readsState(e, writes) {
@@ -293,7 +296,7 @@ function inlineBlock(list, counts, writes) {
       const exprs = cons.t === 'switch' ? [[cons, 'd']] : stmtExprs(cons); // case tests may not run
       const impure = hasEff(s.e);
       if (impure || readsState(s.e, writes)) {
-        const st = { seenEffect: false, found: false, bad: false, cond: false };
+        const st = { seenEffect: false, seenRead: false, found: false, bad: false, cond: false, impure, writes };
         for (const [o, k] of exprs) { reachableFirst(o[k], s.name, st); if (st.found) break; }
         if (!st.found || st.bad) continue;
       }
@@ -710,6 +713,7 @@ function applyTemplates(body) {
   eachExprDeep(body, (o, k) => { o[k] = templates(o[k]); });
 }
 
+let paramSerial = 0;
 function recoverParams(info) {
   const body = info.body;
   for (let i = 0; i < body.length; i++) {
@@ -721,26 +725,16 @@ function recoverParams(info) {
       if (isObfName(s.name)) {
         const oldName = s.name;
         const idx = info.params.indexOf(s.e.name);
-        const hintName = (info.name && FN_PARAM_HINTS[info.name]?.[idx]) || (info._paramHints?.[idx]) || s.e.name;
+        const hintName = '__p' + (1000 + paramSerial++); // unique, because nested functions use it too
         info.params[idx] = hintName;
         const repl = (list) => {
           for (const st of list) {
             for (const [o, k] of stmtExprs(st)) o[k] = mapExpr(o[k], n => {
               if (n.k === 'id' && n.name === oldName) return E.id(hintName);
               if (n.k === 'fn' && n.info?.body) {
-                if (isParam(hintName) && n.info.params.includes(hintName)) {
-                  const subIdx = n.info.params.indexOf(hintName);
-                  const subNew = '__p' + (100 + subIdx);
-                  n.info.params[subIdx] = subNew;
-                  const replSub = (subList) => {
-                    for (const sst of subList) {
-                      for (const [so, sk] of stmtExprs(sst)) so[sk] = mapExpr(so[sk], sn => (sn.k === 'id' && sn.name === hintName ? E.id(subNew) : null));
-                      for (const sb of childBlocks(sst)) replSub(sb);
-                    }
-                  };
-                  replSub(n.info.body);
-                }
-                if (!n.info.params.includes(oldName)) repl(n.info.body);
+                const inner = [];
+                fnBodies(n, inner);
+                for (const f of inner) if (!f.params.includes(oldName)) repl(f.body);
               }
               return null;
             });
@@ -1286,6 +1280,8 @@ function rename(info, usedOuter = new Set(), outerObfMap = new Map()) {
   };
 
   const fix = (body) => {
+    // functions are visible before their declaration, so their names are settled first
+    for (const s of body) if (s.t === 'fndecl' && isObfName(s.info.name)) s.info.name = allocName(s.info.name, 'fn');
     for (const s of body) {
       if (s.t === 'fndecl') rename(s.info, names, obfMap);
       if (s.t === 'var' && s.e?.k === 'fn' && s.e.info && !s.e.info.name && !isTemp(s.name)) {
@@ -1321,6 +1317,7 @@ function rename(info, usedOuter = new Set(), outerObfMap = new Map()) {
       for (const [o, k] of stmtExprs(s)) o[k] = mapExpr(o[k], (n) => {
         if (n.k === 'id' && (isTemp(n.name) || isObfName(n.name) || map.has(n.name))) { n.name = allocName(n.name); }
         if (n.k === 'fn') {
+          if (n.info.selfName && isObfName(n.info.name)) n.info.name = allocName(n.info.name, 'fn');
           rename(n.info, names, obfMap);
           if (n.info.methods) for (const m of n.info.methods) if (m.fn && m.fn.info) rename(m.fn.info, names, obfMap);
           for (const f of [n.info.fieldsInit, n.info.staticInit]) if (f) rename(f, names, obfMap);

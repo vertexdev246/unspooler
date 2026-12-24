@@ -54,6 +54,8 @@ P.literalTarget = function (target, out) {
   if (target.k !== 'id') return null;
   const at = out.findIndex(s => s.t === 'var' && s.name === target.name);
   if (at < 0 || out[at].e?.k !== 'obj' || !this.isStable(out[at].e)) return null;
+  const rest = out.slice(at + 1);
+  if (out[at].e.props.some(p => p.kind === 'spread') && rest.some(s => s.t !== 'var' || hasEffect(s.e))) return null; // the copy cannot move past these
   const uses = (s) => JSON.stringify(s, (k, v) => (k === 'pos' ? undefined : v)).includes(JSON.stringify(target.name));
   if (out.slice(at + 1).some(uses)) return null;
   const [decl] = out.splice(at, 1);
@@ -96,13 +98,45 @@ P.matchSpread = function (i, iterable, st, out) {
   const arr = this.regExpr(st, store.ops[0]);
   this.flush(st, out);
   const item = E.spread(this.pin(iterable, out));
-  if (arr.k === 'arr') arr.elems.push(item);
-  else out.push({ t: 'expr', e: E.call(E.member(arr, 'push'), [item]) });
+  // the iterable is read now, so the array has to exist now
+  if (arr.k === 'arr') {
+    arr.elems.push(item);
+    const n = this.newVar();
+    out.push({ t: 'var', kind: 'const', name: n, e: arr });
+    this.tempDefs.set(n, arr);
+    for (const [r, x] of st.regs) if (x === arr) st.regs.set(r, E.id(n));
+  } else if (!this.appendTo(arr, item, out)) out.push({ t: 'expr', e: E.call(E.member(arr, 'push'), [item]) });
   st.regs.set(-7 - store.ops[1], E.arrayEnd());
   st.acc = null;
   return i + 16;
 };
 
+/** Add `item` to the array literal held by temp `arr`, if everything since its declaration only computes `item`. */
+P.appendProp = function (obj, key, kexpr, value, out) {
+  const at = obj.k === 'id' ? out.findIndex(s => s.t === 'var' && s.name === obj.name && s.e?.k === 'obj') : -1;
+  if (at < 0 || (kexpr && !this.isStable(kexpr))) return false;
+  const e = this.foldTemps(value, out.slice(at + 1));
+  if (!e || JSON.stringify(e).includes(JSON.stringify(obj.name))) return false;
+  out[at].e.props.push(kexpr ? { key: kexpr, value: e, kind: 'init', computed: true } : { key, value: e, kind: 'init', computed: false });
+  out.length = at + 1;
+  return true;
+};
+P.appendTo = function (arr, item, out) {
+  const at = arr.k === 'id' ? out.findIndex(s => s.t === 'var' && s.name === arr.name && s.e?.k === 'arr') : -1;
+  const e = at < 0 ? null : this.foldTemps(item, out.slice(at + 1));
+  if (!e || JSON.stringify(e).includes(JSON.stringify(arr.name))) return false;
+  out[at].e.elems.push(e);
+  out.length = at + 1;
+  return true;
+};
+/** The array literal behind `e`, when nothing else needs it: `f(...[a, ...b])` is `f(a, ...b)`. */
+P.takeArray = function (e, out) {
+  if (e.k === 'arr') return e;
+  const last = out[out.length - 1];
+  if (e.k !== 'id' || last?.t !== 'var' || last.name !== e.name || last.e?.k !== 'arr') return null;
+  out.pop();
+  return last.e;
+};
 /** `const [a, , b = 1, ...c] = iterable` */
 P.matchArrayDestruct = function (ins, i, iterable, st, out) {
   const before = new Set(this.doneTry);

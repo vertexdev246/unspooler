@@ -41,6 +41,8 @@ function hasEffect(e) {
   }
 }
 
+/** Whether a literal copies from another object, which has to happen exactly when it is created. */
+const copies = (e) => (e.k === 'arr' ? e.elems.some(x => x?.k === 'spread') : e.props.some(p => p.kind === 'spread'));
 class Stop extends Error {}
 
 class FnDec {
@@ -171,7 +173,7 @@ class FnDec {
       return;
     }
     const lazyId = e.k === 'id' && e.name && !this.mutable.has(e.name) && (/^\$[a-z]+\d*$/.test(e.name) || e.name[0] === '#' || e.name[0] === '.' || /^__p\d+$/.test(e.name) || e.name === 'this' || e.name === 'new.target' || this.paramNames.includes(e.name));
-    if (e.k === 'lit' || e.k === 'undef' || e.k === 'raw' || e.k === 'hole' || lazyId || e.k === 'obj' || e.k === 'arr' || e.k === 'classdesc' || e.k === 'tmplobj' || e.k === 'privacc' || e.k === 'accpair' || e.slot) { st.regs.set(r, e); return; }
+    if (e.k === 'lit' || e.k === 'undef' || e.k === 'raw' || e.k === 'hole' || lazyId || ((e.k === 'obj' || e.k === 'arr') && !copies(e)) || e.k === 'classdesc' || e.k === 'tmplobj' || e.k === 'privacc' || e.k === 'accpair' || e.slot) { st.regs.set(r, e); return; }
     const n = this.newVar();
     out.push({ t: 'var', kind: 'const', name: n, e });
     this.tempDefs.set(n, e);
