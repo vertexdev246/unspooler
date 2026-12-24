@@ -27,10 +27,23 @@ const E = {
   regexp: (pattern, flags) => ({ k: 'regexp', pattern, flags }),
   await_: (e) => ({ k: 'await', e }),
   yield_: (e, delegate) => ({ k: 'yield', e, delegate }),
+  /** obj.key, or obj[Symbol.x] when the key is an expression */
+  prop: (obj, key) => (typeof key === 'string' ? E.member(obj, key) : E.index(obj, key)),
+  /** obj[key], or obj.#name for a private name */
+  at: (obj, key) => (key.k === 'id' && key.name[0] === '#' ? E.member(obj, key.name) : E.index(obj, key)),
+  /** the next free index of an array literal that contains a spread */
+  arrayEnd: () => ({ k: 'raw', text: '/*array end*/', arrayEnd: true }),
 };
 
 const q = (s) => JSON.stringify(String(s)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 const propKey = (k) => (typeof k === 'string' && ID.test(k) ? k : (typeof k === 'number' ? String(k) : q(k)));
+
+const NAME = /^#?[A-Za-z_$][\w$]*$/;
+const plist = (info, ind = '') => info.params.map((p, i) => (info.defs?.[i] ? p + ' = ' + paren(info.defs[i], 2) : p)).join(', ');
+const patStr = (s, ind) => {
+  const parts = s.destruct.map((n, i) => (n === null ? '' : (s.pat.rest === i ? '...' : '') + n + (s.pat.defs[i] ? ' = ' + paren(s.pat.defs[i], 2) : '')));
+  return '[' + parts.join(', ') + (parts.length && parts[parts.length - 1] === '' ? ',' : '') + ']';
+};
 
 function prec(e) {
   switch (e.k) {
@@ -44,7 +57,7 @@ function prec(e) {
     default: return 20;
   }
 }
-const paren = (e, min) => (prec(e) < min ? '(' + expr(e) + ')' : expr(e));
+const paren = (e, min, ind) => (prec(e) < min ? '(' + expr(e, ind) + ')' : expr(e, ind));
 
 function expr(e, ind = '') {
   switch (e.k) {
@@ -59,26 +72,29 @@ function expr(e, ind = '') {
     case 'hole': return '/*hole*/undefined';
     case 'raw': return e.text;
     case 'regexp': return '/' + e.pattern + '/' + e.flags;
-    case 'member': return paren(e.obj, 19) + (e.opt ? '?.' : (ID.test(e.prop) ? '.' : '')) + (ID.test(e.prop) ? e.prop : '[' + q(e.prop) + ']');
-    case 'index': return paren(e.obj, 19) + (e.opt ? '?.' : '') + '[' + expr(e.key, ind) + ']';
-    case 'call': return callee(e, ind) + (e.opt ? '?.' : '') + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
-    case 'new': return 'new ' + paren(e.fn, 19) + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
+    case 'tagged': return callee(e, ind) + '`' + e.raw.map((r, i) => r + (i < e.args.length ? '${' + expr(e.args[i], ind) + '}' : '')).join('') + '`';
+    case 'member': return paren(e.obj, 19, ind) + (e.opt ? '?.' : (NAME.test(e.prop) ? '.' : '')) + (NAME.test(e.prop) ? e.prop : '[' + q(e.prop) + ']');
+    case 'index': return paren(e.obj, 19, ind) + (e.opt ? '?.' : '') + '[' + expr(e.key, ind) + ']';
+    case 'call':
+      if (e.recv) return callee(e, ind) + '.call(' + [e.recv, ...e.args].map(a => expr(a, ind)).join(', ') + ')';
+      return callee(e, ind) + (e.opt ? '?.' : '') + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
+    case 'new': return 'new ' + paren(e.fn, 19, ind) + '(' + e.args.map(a => expr(a, ind)).join(', ') + ')';
     case 'bin': case 'logic': {
       const p = PREC[e.op] || 10;
-      const left = e.op === '**' ? paren(e.l, p + 1) : paren(e.l, p);
+      const left = e.op === '**' ? paren(e.l, p + 1, ind) : paren(e.l, p, ind);
       const assoc = (e.op === '&&' || e.op === '||') && e.r.k === 'logic' && e.r.op === e.op;
-      const right = e.op === '**' || assoc ? paren(e.r, p) : paren(e.r, p + 1);
+      const right = e.op === '**' || assoc ? paren(e.r, p, ind) : paren(e.r, p + 1, ind);
       return left + ' ' + e.op + ' ' + right;
     }
-    case 'un': return e.post ? paren(e.e, 16) + e.op : (e.op.length > 1 && /[a-z]/.test(e.op) ? e.op + ' ' : e.op) + paren(e.e, 15);
-    case 'cond': return paren(e.c, 4) + ' ? ' + paren(e.a, 2) + ' : ' + paren(e.b, 2);
-    case 'assign': return expr(e.target, ind) + ' ' + e.op + ' ' + paren(e.value, 2);
-    case 'await': return 'await ' + paren(e.e, 15);
-    case 'yield': return 'yield' + (e.delegate ? '*' : '') + (e.e ? ' ' + paren(e.e, 2) : '');
-    case 'spread': return '...' + paren(e.e, 2);
+    case 'un': return e.post ? paren(e.e, 16, ind) + e.op : (e.op.length > 1 && /[a-z]/.test(e.op) ? e.op + ' ' : e.op) + paren(e.e, 15, ind);
+    case 'cond': return paren(e.c, 4, ind) + ' ? ' + paren(e.a, 2, ind) + ' : ' + paren(e.b, 2, ind);
+    case 'assign': return expr(e.target, ind) + ' ' + e.op + ' ' + paren(e.value, 2, ind);
+    case 'await': return 'await ' + paren(e.e, 15, ind);
+    case 'yield': return 'yield' + (e.delegate ? '*' : '') + (e.e ? ' ' + paren(e.e, 2, ind) : '');
+    case 'spread': return '...' + paren(e.e, 2, ind);
     case 'tostr': return 'String(' + expr(e.e, ind) + ')';
     case 'tmpl': return '`' + e.parts.map(p => (typeof p === 'string' ? p.replace(/[`\\]|\$\{/g, '\\$&').replace(/\r/g, '\\r').replace(/\n/g, '\\n') : '${' + expr(p, ind) + '}')).join('') + '`';
-    case 'arr': return '[' + e.elems.map(x => (x ? expr(x, ind) : '')).join(', ') + ']';
+    case 'arr': return '[' + e.elems.map(x => (x ? expr(x, ind) : '')).join(', ') + (e.elems.length && !e.elems[e.elems.length - 1] ? ',' : '') + ']';
     case 'obj': {
       if (!e.props.length) return '{}';
       const i2 = ind + '  ';
@@ -94,7 +110,7 @@ function callee(e, ind) {
     return expr(f, ind);
   }
   if (f.k === 'fn') return '(' + expr(f, ind) + ')';
-  return paren(f, 19);
+  return paren(f, 19, ind);
 }
 function prop(p, ind) {
   if (p.kind === 'spread') return '...' + expr(p.value, ind);
@@ -103,42 +119,68 @@ function prop(p, ind) {
   if (p.kind === 'get' || p.kind === 'set') return p.kind + ' ' + k + fnTail(p.value.info, ind);
   if (p.value.k === 'fn' && p.value.info.method) return (p.value.info.async ? 'async ' : '') + (p.value.info.generator ? '*' : '') + k + fnTail(p.value.info, ind);
   if (p.value.k === 'id' && !p.computed && p.key === p.value.name) return k;
-  return k + ': ' + paren(p.value, 2).replace(/^/, '');
+  return k + ': ' + paren(p.value, 2, ind);
 }
 function fnTail(info, ind) {
-  const params = info.params.join(', ');
-  return '(' + params + ') ' + block(info.body, ind);
+  const params = plist(info, ind);
+  return '(' + params + ') ' + fnBlock(info, ind);
 }
 function fnExpr(info, ind) {
   const pre = info.async ? 'async ' : '';
   if (info.arrow) {
-    const ps = info.params.length === 1 && ID.test(info.params[0]) ? info.params[0] : '(' + info.params.join(', ') + ')';
+    const ps = info.params.length === 1 && ID.test(info.params[0]) && !info.defs?.[0] ? info.params[0] : '(' + plist(info, ind) + ')';
     const b = info.body;
-    if (b.length === 1 && b[0].t === 'return' && b[0].e && b[0].e.k !== 'obj') return pre + ps + ' => ' + paren(b[0].e, 3);
-    return pre + ps + ' => ' + block(b, ind);
+    if (!info.directive && b.length === 1 && b[0].t === 'return' && b[0].e && b[0].e.k !== 'obj') return pre + ps + ' => ' + paren(b[0].e, 3, ind);
+    return pre + ps + ' => ' + fnBlock(info, ind);
   }
   if (info.isClass) return classExpr(info, ind);
-  return pre + 'function' + (info.generator ? '*' : '') + (info.name ? ' ' + info.name : '') + '(' + info.params.join(', ') + ') ' + block(info.body, ind);
+  const tail = '(' + plist(info, ind) + ') ' + fnBlock(info, ind);
+  // a name the body mentions but does not bind belongs to an outer variable; do not shadow it
+  const named = info.name && ID.test(info.name) && (info.selfName || !new RegExp('(?<![\\w$])' + info.name.replace(/\$/g, '\\$') + '(?![\\w$])').test(tail));
+  return pre + 'function' + (info.generator ? '*' : '') + (named ? ' ' + info.name : '') + tail;
+}
+/** The initialiser function V8 makes out of a class's fields and static blocks, as class members again. */
+function fieldLines(init, isStatic, ind) {
+  const lines = [], pre = ind + (isStatic ? 'static ' : '');
+  let pending = [];
+  const flushBlock = () => { if (pending.length) lines.push(pre + block(pending, ind)); pending = []; };
+  for (const s of init.body) {
+    if (s.t !== 'field') { pending.push(s); continue; }
+    const key = typeof s.key !== 'string' ? '[' + expr(s.key, ind) + ']' : s.key[0] === '#' ? s.key : propKey(s.key);
+    let value = paren(s.e, 2, ind);
+    if (isStatic) flushBlock();
+    else if (pending.length) { value = '(() => ' + block([...pending, { t: 'return', e: s.e }], ind) + ')()'; pending = []; }
+    lines.push(pre + key + (s.e.k === 'undef' ? '' : ' = ' + value) + ';');
+  }
+  if (isStatic) flushBlock();
+  return lines;
 }
 function classExpr(info, ind) {
   const i2 = ind + '  ';
   const ext = info.superClass ? ' extends ' + expr(info.superClass, ind) : '';
   const lines = [];
-  if (info.body && info.body.length) {
-    lines.push(i2 + 'constructor(' + info.params.join(', ') + ') ' + block(info.body, i2));
+  if (!/^Default/.test(info.kind) && (info.body.length || info.params.length)) {
+    lines.push(i2 + 'constructor(' + plist(info, ind) + ') ' + block(info.body, i2));
   }
+  if (info.fieldsInit) lines.push(...fieldLines(info.fieldsInit, false, i2));
   for (const m of info.methods || []) {
     const fn = m.fn.info;
     const st = m.static ? 'static ' : '';
     const as = fn.async ? 'async ' : '';
     const gn = fn.generator ? '*' : '';
     const gs = fn.kind && /Getter/.test(fn.kind) ? 'get ' : fn.kind && /Setter/.test(fn.kind) ? 'set ' : '';
-    const k = m.computed ? '[' + expr(m.key, i2) + ']' : propKey(m.key);
-    lines.push(i2 + st + gs + as + gn + k + '(' + fn.params.join(', ') + ') ' + block(fn.body, i2));
+    const k = m.computed ? '[' + expr(m.key, i2) + ']' : (m.key[0] === '#' ? m.key : propKey(m.key));
+    lines.push(i2 + st + gs + as + gn + k + '(' + plist(fn, i2) + ') ' + block(fn.body, i2));
   }
+  if (info.staticInit) lines.push(...fieldLines(info.staticInit, true, i2));
   return 'class' + (info.name ? ' ' + info.name : '') + ext + ' {\n' + lines.join('\n') + '\n' + ind + '}';
 }
 
+function fnBlock(info, ind) {
+  const b = block(info.body, ind);
+  if (!info.directive) return b;
+  return '{\n' + ind + '  "use strict";\n' + (b === '{}' ? ind + '}' : b.slice(2));
+}
 function block(stmts, ind = '') {
   if (!stmts.length) return '{}';
   const i2 = ind + '  ';
@@ -153,9 +195,9 @@ function stmt(s, ind) {
         s.e.info.name = s.name;
         return ind + classExpr(s.e.info, ind);
       }
-      return ind + s.kind + ' ' + s.name + (s.e ? ' = ' + paren(s.e, 2).replace(/^/, '') : '') + ';';
+      return ind + s.kind + ' ' + (s.pat ? patStr(s, ind) : s.name) + (s.e ? ' = ' + paren(s.e, 2, ind) : '') + ';';
     case 'decl': return ind + s.kind + ' ' + s.names.join(', ') + ';';
-    case 'fndecl': return ind + (s.info.async ? 'async ' : '') + 'function' + (s.info.generator ? '*' : '') + ' ' + s.info.name + '(' + s.info.params.join(', ') + ') ' + block(s.info.body, ind);
+    case 'fndecl': return ind + (s.info.async ? 'async ' : '') + 'function' + (s.info.generator ? '*' : '') + ' ' + s.info.name + '(' + plist(s.info, ind) + ') ' + fnBlock(s.info, ind);
     case 'return': return ind + (s.e ? 'return ' + e(s.e) : 'return') + ';';
     case 'throw': return ind + 'throw ' + e(s.e) + ';';
     case 'break': return ind + (s.label ? 'break ' + s.label : 'break') + ';';
@@ -171,7 +213,7 @@ function stmt(s, ind) {
     case 'while': return ind + (s.label ? s.label + ': ' : '') + 'while (' + e(s.c) + ') ' + block(s.body, ind);
     case 'dowhile': return ind + (s.label ? s.label + ': ' : '') + 'do ' + block(s.body, ind) + ' while (' + e(s.c) + ');';
     case 'for': return ind + (s.label ? s.label + ': ' : '') + 'for (' + (s.init || '') + '; ' + (s.c ? e(s.c) : '') + '; ' + (s.update || '') + ') ' + block(s.body, ind);
-    case 'forin': return ind + (s.label ? s.label + ': ' : '') + 'for (' + s.decl + ' ' + s.name + ' ' + (s.of ? 'of' : 'in') + ' ' + e(s.e) + ') ' + block(s.body, ind);
+    case 'forin': return ind + (s.label ? s.label + ': ' : '') + 'for ' + (s.isAwait ? 'await ' : '') + '(' + s.decl + ' ' + (s.pat ? patStr(s, ind) : s.name) + ' ' + (s.of ? 'of' : 'in') + ' ' + e(s.e) + ') ' + block(s.body, ind);
     case 'try': {
       let o = ind + 'try ' + block(s.body, ind);
       if (s.catchBody) o += ' catch' + (s.param ? ' (' + s.param + ')' : '') + ' ' + block(s.catchBody, ind);
@@ -180,7 +222,7 @@ function stmt(s, ind) {
     }
     case 'switch': {
       const i2 = ind + '  ';
-      return ind + 'switch (' + e(s.d) + ') {\n' + s.cases.map(c => i2 + (c.test ? 'case ' + e(c.test) : 'default') + ':\n' + c.body.map(b => stmt(b, i2 + '  ')).join('\n')).join('\n') + '\n' + ind + '}';
+      return ind + (s.label ? s.label + ': ' : '') + 'switch (' + e(s.d) + ') {\n' + s.cases.map(c => i2 + (c.test ? 'case ' + e(c.test) : 'default') + ':' + (c.body.some(b => b.t === 'decl' || b.t === 'var' || b.t === 'fndecl') ? ' ' + block(c.body, i2) : '\n' + c.body.map(b => stmt(b, i2 + '  ')).join('\n'))).join('\n') + '\n' + ind + '}';
     }
     case 'comment': return ind + '/* ' + s.text + ' */';
     case 'label': return ind + s.name + ':';

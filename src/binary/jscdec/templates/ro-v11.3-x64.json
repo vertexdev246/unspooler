@@ -6,10 +6,10 @@
     "type": "undefined"
   },
   "root:5": {
-    "type": "null"
+    "type": "hole"
   },
   "root:6": {
-    "type": "hole"
+    "type": "null"
   },
   "root:7": {
     "type": "true"

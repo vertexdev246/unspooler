@@ -49,23 +49,6 @@ P.regsWritten = function (from, to) {
   }
   return w;
 };
-P.firstAccessIsRead = function (r, fromOff, toOff) {
-  for (const ins of this.insns) {
-    if (ins.off < fromOff || ins.off >= toOff) continue;
-    if (ins.name === 'SuspendGenerator' || ins.name === 'ResumeGenerator') continue;
-    const ty = ins.types || [];
-    for (let k = 0; k < ty.length; k++) {
-      const t = ty[k];
-      const reg = (t === 'kReg' || t === 'kRegInOut') && ins.ops[k] === -7 - r;
-      if (reg) return true;
-      if (t === 'kRegList') { for (let j = 0; j < ins.ops[k + 1]; j++) if (ins.ops[k] - j === -7 - r) return true; }
-      if ((t === 'kRegPair' || t === 'kRegOutPair') && (ins.ops[k] === -7 - r || ins.ops[k] - 1 === -7 - r)) return t === 'kRegPair';
-    }
-    if (/^Star(\d+)?$/.test(ins.name)) { const x = ins.name === 'Star' ? -7 - ins.ops[0] : Number(ins.name.slice(4)); if (x === r) return false; }
-    if (ins.name === 'Mov' && -7 - ins.ops[1] === r) return false;
-  }
-  return false;
-};
 P.commit = function (st, out) {
   this.flush(st, out);
   for (const [r, e] of [...st.regs]) {
@@ -81,17 +64,8 @@ P.doLoop = function (jl, i, st, out, parent) {
   this.commit(st, out);
   const header = this.insns[i].off;
   const exit = jl.off + jl.len;
-  for (const r of this.regsWritten(header, jl.off)) {
-    if (!st.regs.has(r) || this.vars.has(r)) continue;
-    const cur = st.regs.get(r);
-    if (cur.k === 'undef') continue;
-    const live = this.firstAccessIsRead(r, header, jl.off) || this.firstAccessIsRead(r, exit, this.bc.length);
-    if (!live) continue;
-    const n = this.newVar();
-    out.push({ t: 'var', kind: 'let', name: n, e: cur });
-    this.vars.set(r, n);
-    st.regs.set(r, E.id(n));
-  }
+  const needed = new Set([...this.liveAt(header), ...this.liveOut(header, exit)]);
+  const made = this.promote([...this.regsWritten(header, jl.off)].filter(r => needed.has(r)), st, out, this.skipRegs);
   const stBody = this.clone(st);
   const ctx = { header, exit, cont: jl.off, parent, label: null, forinKey: null };
   const body = [];
@@ -110,6 +84,7 @@ P.doLoop = function (jl, i, st, out, parent) {
   }
   if (ctx.label) stmt.label = ctx.label;
   out.push(stmt);
+  this.demote(made, exit);
   st.acc = null;
   return this.at.get(exit);
 };
@@ -170,22 +145,20 @@ P.mergeRegs = function (st, parentOut, insertAt, sts, outs, joinOff, base) {
       if (es[0] && b0 && sameExpr(es[0], b0)) { st.regs.set(r, es[0]); continue; }
       if (es[0] && es[0].k === 'id' && es[0].name[0] !== '$') { st.regs.set(r, es[0]); continue; }
       if (es[0] && (es[0].k === 'lit' || es[0].k === 'undef' || es[0].k === 'fn' || es[0].k === 'raw')) { st.regs.set(r, es[0]); continue; }
-      if (joinOff !== undefined && !this.firstAccessIsRead(r, joinOff, this.bc.length)) { st.regs.set(r, es[0]); continue; }
+      if (!es[0] || (joinOff !== undefined && !this.liveAt(joinOff).has(r))) { if (es[0]) st.regs.set(r, es[0]); continue; }
       const n = this.newVar();
+      this.mutable.add(n);
       decls.push(n);
       outs[0].push({ t: 'expr', e: E.assign(E.id(n), es[0]) });
       st.regs.set(r, E.id(n));
       continue;
     }
     if (es.every(e => e && sameExpr(e, es[0]))) { st.regs.set(r, es[0]); continue; }
-    if (joinOff !== undefined && !this.firstAccessIsRead(r, joinOff, this.bc.length)) { st.regs.set(r, es.find(Boolean) || E.undef()); continue; }
-    if (es.some(e => !e)) {
-      st.regs.set(r, es.find(Boolean));
-      continue;
-    }
+    if (joinOff !== undefined && !this.liveAt(joinOff).has(r)) { st.regs.set(r, es.find(Boolean) || E.undef()); continue; }
+    if (es.some(e => e && e.k === 'raw' && /^\/\*/.test(e.text))) { st.regs.set(r, es.find(Boolean)); continue; }
     let n = this.vars.get(r);
-    if (!n) { n = this.newVar(); decls.push(n); }
-    es.forEach((e, k) => { if (!(e.k === 'id' && e.name === n)) outs[k].push({ t: 'expr', e: E.assign(E.id(n), e) }); });
+    if (!n) { n = this.newVar(); this.mutable.add(n); decls.push(n); }
+    es.forEach((e, k) => { if (e && !(e.k === 'id' && e.name === n)) outs[k].push({ t: 'expr', e: E.assign(E.id(n), e) }); });
     st.regs.set(r, E.id(n));
   }
   if (decls.length) parentOut.splice(insertAt, 0, { t: 'decl', kind: 'let', names: decls });
@@ -213,11 +186,18 @@ P.doCond = function (ins, i, end, st, out, loop, ifctx) {
   if (kind === 'forin') return i + 1;
   if (t == null || t <= ins.off) { out.push({ t: 'comment', text: 'bad cond jump' }); return i + 1; }
 
+  // the jump leaves the tested value in the accumulator; keep it if the code that follows reads it
+  st.tested = null;
+  if (this.live.acc[i + 1] && st.acc && !st.acc.forinKey) {
+    st.acc = { e: this.pin(st.acc.e, out), used: true };
+    st.tested = { e: st.acc.e, used: true };
+  }
   for (let l = loop; l; l = l.parent) {
     if (t === l.exit || t === l.exit2) {
       const J = this.jumpExpr(ins, st);
       this.commit(st, out);
       out.push({ t: 'if', c: J, a: [{ t: 'break', label: l === loop ? null : this.labelFor(l) }], b: null });
+      st.acc = st.tested;
       return i + 1;
     }
   }
@@ -231,10 +211,11 @@ P.doCond = function (ins, i, end, st, out, loop, ifctx) {
 
   const Jexpr = this.jumpExpr(ins, st);
   const cont = neg(Jexpr);
-  { const cf = this.constCond(cont); if (cf === true) return i + 1; if (cf === false) return this.idxAt(t); }
+  { const cf = this.constCond(cont); if (cf === true) { st.acc = st.tested; return i + 1; } if (cf === false) return this.idxAt(t); }
 
   if (ifctx && t === ifctx.target && out.length === ifctx.start && (kind === 'F' || kind === 'nnull' || kind === 'nundef')) {
     ifctx.cond = E.logic('&&', ifctx.cond, cont);
+    st.acc = st.tested;
     return i + 1;
   }
   if (kind === 'T' && Jexpr.k === 'bin' && Jexpr.op === '===') {
@@ -273,7 +254,7 @@ P.doCond = function (ins, i, end, st, out, loop, ifctx) {
   }
 
   this.commit(st, out);
-  {
+  if (!st.tested) {
     const ch = this.chainCond(ins, i, Jexpr, st, loop);
     if (ch) {
       st.regs = new Map(ch.regs);
@@ -371,7 +352,7 @@ P.buildIf = function (cond, thenStartOrIdx, t, st, out, loop, resumeIdx, merged,
   const thenEnd = hasElse ? last.off : t;
   const ifctx = { target: t, start: 0, cond };
   const stT = this.clone(st); const oT = [];
-  stT.acc = null;
+  stT.acc = st.tested || null;
   this.flush(st, out);
   this.walk(thenStart, thenEnd, stT, oT, loop, ifctx);
   this.flush(stT, oT);
@@ -390,7 +371,8 @@ P.buildIf = function (cond, thenStartOrIdx, t, st, out, loop, resumeIdx, merged,
   if (hasElse) { if (!terminal(oE)) { sts.push(stE); outs.push(oE); } }
   else { sts.push(st); outs.push(null); }
   const real = outs.map(o => o || []);
-  if (sts.length === 1) { st.regs = new Map(sts[0].regs); st.chain = sts[0].chain; st.ctxRegs = sts[0].ctxRegs; }
+  if (sts.length === 1 && sts[0] !== st) { this.mergeRegs(st, out, insertAt, sts, real, elseEnd, new Map(st.regs)); st.chain = sts[0].chain; st.ctxRegs = sts[0].ctxRegs; }
+  else if (sts.length === 1) { st.regs = new Map(sts[0].regs); st.chain = sts[0].chain; st.ctxRegs = sts[0].ctxRegs; }
   else {
     const tmpOuts = outs.map(o => o || []);
     this.mergeRegs(st, out, insertAt, sts, tmpOuts, hasElse ? elseEnd : t);
@@ -401,59 +383,28 @@ P.buildIf = function (cond, thenStartOrIdx, t, st, out, loop, resumeIdx, merged,
   return this.idxAt(hasElse ? elseEnd : t);
 };
 P.trySwitch = function (ins, i, Jexpr, st, out, loop, end) {
-  const prev = this.insns[i - 1];
+  // the discriminant may be copied to a register between the first test and its jump
+  let p = i - 1;
+  const copies = [];
+  while (this.insns[p]?.name === 'Mov') copies.push(this.insns[p--]);
+  const prev = this.insns[p];
   if (!prev || !/^(TestEqualStrict|TestReferenceEqual)$/.test(prev.name)) return null;
-  const tagOp = prev.ops[0];
+  const tags = new Set([prev.ops[0], ...copies.filter(m => m.ops[0] === prev.ops[0]).map(m => m.ops[1])]);
   const cases = [{ test: Jexpr.r, L: this.jt(ins) }];
   let j = i + 1;
   for (;;) {
-    const a = this.insns[j], b = this.insns[j + 1], c = this.insns[j + 2];
-    if (!(a && b && c && /^Lda/.test(a.name) && b.name === prev.name && b.ops[0] === tagOp && /^JumpIf(ToBoolean)?True(Constant)?$/.test(c.name))) break;
     const s2 = this.clone(st); s2.acc = null; const tmp = [];
-    this.step(a, j, end, s2, tmp, loop);
+    let k = j;
+    while (this.insns[k] && k < j + 6 && /^(Lda|GetNamedProperty|Star|ThrowReferenceErrorIfHole)/.test(this.insns[k].name)) k = this.step(this.insns[k], k, end, s2, tmp, loop);
+    const b = this.insns[k], c = this.insns[k + 1];
+    if (!(k > j && b && c && b.name === prev.name && tags.has(b.ops[0]) && /^JumpIf(ToBoolean)?True(Constant)?$/.test(c.name))) break;
     if (!s2.acc || tmp.length) return null;
     cases.push({ test: s2.acc.e, L: this.jt(c) });
-    j += 3;
+    j = k + 2;
   }
   const dj = this.insns[j];
   if (!dj || !this.isUncond(dj)) return null;
-  const D = this.jt(dj);
-  const starts = [...new Set([...cases.map(c => c.L), D])].sort((x, y) => x - y);
-  let Lend = D;
-  const bodyFrom = starts[0];
-  for (const x of this.insns) {
-    if (x.off < bodyFrom || !this.isUncond(x)) continue;
-    const t = this.jt(x);
-    if (t != null && t > x.off && t >= Math.max(...starts) && t <= end) Lend = Math.max(Lend, t);
-    if (x.off >= Lend) break;
-  }
-  if (D === Lend && !cases.some(c => c.L === D)) { /* no default */ }
-  const bounds = [...starts.filter(s => s < Lend), Lend];
-  const ctx = { header: -1, exit: Lend, cont: -1, parent: loop, isSwitch: true, label: null };
-  const entries = [];
-  const sts = [];
-  for (let k = 0; k < bounds.length - 1; k++) {
-    const s0 = bounds[k], e0 = bounds[k + 1];
-    const stc = this.clone(st); stc.acc = null;
-    const body = [];
-    this.walk(s0, e0, stc, body, ctx);
-    this.flush(stc, body);
-    const tests = cases.filter(c => c.L === s0).map(c => c.test);
-    const isDefault = s0 === D && Lend !== D;
-    entries.push({ start: s0, tests, isDefault, body });
-  }
-  this.flush(st, out);
-  const sw = { t: 'switch', d: Jexpr.l, cases: [] };
-  for (const e of entries) {
-    const list = [];
-    if (e.isDefault) list.push({ test: null });
-    e.tests.forEach(tst => list.push({ test: tst }));
-    list.forEach((c, q) => sw.cases.push({ test: c.test, body: q === list.length - 1 ? e.body : [] }));
-  }
-  if (!sw.cases.length) return null;
-  out.push(sw);
-  st.acc = null;
-  return this.idxAt(Lend);
+  return this.emitSwitch(Jexpr.l, cases, this.jt(dj), st, out, loop, end);
 };
 P.trySmiSwitch = function (ins, i, Jexpr, st, out, loop, end) {
   let swIdx = -1;
@@ -464,46 +415,49 @@ P.trySmiSwitch = function (ins, i, Jexpr, st, out, loop, end) {
   const swIns = this.insns[swIdx];
   const dj = this.insns[swIdx + 1]?.name === 'Ldar' ? this.insns[swIdx + 2] : this.insns[swIdx + 1];
   if (!dj || !this.isUncond(dj)) return null;
-  const D = this.jt(dj);
-  const cases = [];
-  for (let k = 0; k < swIns.ops[1]; k++) {
-    const v = this.poolv(swIns.ops[0] + k);
-    if (v.kind === 'smi') cases.push({ test: E.lit(swIns.ops[2] + k), L: swIns.off + v.value });
-  }
+  const disc = Jexpr.l?.k === 'un' && Jexpr.l.op === 'typeof' ? Jexpr.l.e : Jexpr.l;
+  return this.emitSwitch(disc, this.switchTargets(swIns).map(t => ({ test: E.lit(t.value), L: t.off })), this.jt(dj), st, out, loop, end);
+};
+P.emitSwitch = function (disc, cases, D, st, out, loop, end) {
+  // holes in a jump table go to the default clause
+  cases = cases.filter(c => c.L !== D || c.test.k !== 'lit' || typeof c.test.v !== 'number');
   const starts = [...new Set([...cases.map(c => c.L), D])].sort((x, y) => x - y);
-  let Lend = D;
-  const dIns = this.insns[this.idxAt(D)];
-  if (dIns && this.isUncond(dIns) && this.jt(dIns) > D) Lend = Math.max(Lend, this.jt(dIns));
+  const last = starts[starts.length - 1];
+  // `break` is the nearest jump from an earlier clause past the start of the last one
+  let Lend = Infinity;
   for (const x of this.insns) {
-    if (x.off < starts[0] || !this.isUncond(x)) continue;
+    if (x.off < starts[0] || x.off >= last || !this.isJumpIns(x)) continue;
     const t = this.jt(x);
-    if (t != null && t > x.off && t >= Math.max(...starts) && t <= end) Lend = Math.max(Lend, t);
-    if (x.off >= Lend) break;
+    if (t == null || t < last || t > end) continue;
+    let leaves = false;
+    for (let l = loop; l; l = l.parent) if (t === l.exit || t === l.exit2 || t === l.cont) leaves = true;
+    if (this.finStack?.some(f => f.fb === t || f.fb2 === t)) leaves = true;
+    if (!leaves) Lend = Math.min(Lend, t);
   }
+  // no clause breaks: whatever follows the default entry simply continues after the switch
+  if (Lend === Infinity) { if (D !== last) return null; Lend = D; }
+  this.flush(st, out);
+  const needed = new Set([...this.liveAt(Lend), ...this.liveOut(starts[0], Lend)]);
+  for (const s of starts) for (const r of this.liveAt(s)) needed.add(r);
+  this.commit(st, out);
+  const made = this.promote([...this.regsWritten(starts[0], Lend)].filter(r => needed.has(r)), st, out);
   const bounds = [...starts.filter(s => s < Lend), Lend];
   const ctx = { header: -1, exit: Lend, cont: -1, parent: loop, isSwitch: true, label: null };
-  const entries = [];
+  const sw = { t: 'switch', d: disc, cases: [] };
   for (let k = 0; k < bounds.length - 1; k++) {
-    const s0 = bounds[k], e0 = bounds[k + 1];
     const stc = this.clone(st); stc.acc = null;
     const body = [];
-    this.walk(s0, e0, stc, body, ctx);
+    this.walk(bounds[k], bounds[k + 1], stc, body, ctx);
     this.flush(stc, body);
-    const tests = cases.filter(c => c.L === s0).map(c => c.test);
-    const isDefault = s0 === D && Lend !== D;
-    entries.push({ start: s0, tests, isDefault, body });
+    const list = cases.filter(c => c.L === bounds[k]).map(c => ({ test: c.test }));
+    if (bounds[k] === D) list.push({ test: null });
+    list.forEach((c, q) => sw.cases.push({ test: c.test, body: q === list.length - 1 ? body : [] }));
   }
-  this.flush(st, out);
-  const disc = Jexpr.l?.k === 'un' && Jexpr.l.op === 'typeof' ? Jexpr.l.e : Jexpr.l;
-  const sw = { t: 'switch', d: disc, cases: [] };
-  for (const e of entries) {
-    const list = [];
-    e.tests.forEach(tst => list.push({ test: tst }));
-    if (e.isDefault) list.push({ test: null });
-    list.forEach((c, q) => sw.cases.push({ test: c.test, body: q === list.length - 1 ? e.body : [] }));
-  }
+  if (Lend === D) for (const c of cases) if (c.L === D) sw.cases.push({ test: c.test, body: [] });
   if (!sw.cases.length) return null;
+  if (ctx.label) sw.label = ctx.label;
   out.push(sw);
+  this.demote(made, Lend);
   st.acc = null;
   return this.idxAt(Lend);
 };
@@ -514,40 +468,47 @@ P.isLoopTarget = function (off, loop) {
 
 P.ternary = function (ins, i, t, last, Jexpr, cont, st, out, loop) {
   const u = this.jt(last);
-  const stF = this.clone(st); stF.acc = null; const oF = [];
+  const stF = this.clone(st); stF.acc = st.tested || null; const oF = [];
   const stJ = this.clone(st); stJ.acc = null; const oJ = [];
   this.walk(ins.off + ins.len, last.off, stF, oF, loop);
   this.walk(t, u, stJ, oJ, loop);
   this.flush(st, out);
-  if (!oF.length && !oJ.length && stF.acc && stJ.acc) {
+  const mF = [], mJ = [];
+  this.mergeRegs(st, out, out.length, [stF, stJ], [mF, mJ], u);
+  if (!oF.length && !oJ.length && !mF.length && !mJ.length && stF.acc && stJ.acc) {
     st.acc = { e: E.cond(cont, stF.acc.e, stJ.acc.e), used: false };
   } else {
     const n = this.newVar('t');
+    this.mutable.add(n);
     out.push({ t: 'decl', kind: 'let', names: [n] });
     if (stF.acc) oF.push({ t: 'expr', e: E.assign(E.id(n), stF.acc.e) });
     if (stJ.acc) oJ.push({ t: 'expr', e: E.assign(E.id(n), stJ.acc.e) });
-    out.push({ t: 'if', c: cont, a: oF, b: oJ });
+    out.push({ t: 'if', c: cont, a: [...oF, ...mF], b: [...oJ, ...mJ] });
     st.acc = { e: E.id(n), used: false };
   }
   return this.at.get(u);
 };
 
 P.valueMerge = function (ins, i, t, Jexpr, cont, st, out, loop, kind) {
-  const lhs = Jexpr.k === 'un' && Jexpr.op === '!' ? Jexpr.e : Jexpr;
+  const isBool = kind === 'F' || kind === 'T';
+  const lhs = isBool ? (kind === 'F' ? neg(cont) : Jexpr) : Jexpr.l;
+  const raw = kind === 'F' && Jexpr.k === 'un' && Jexpr.op === '!' ? Jexpr.e : lhs;
   const sT = this.clone(st); const oT = [];
-  sT.acc = null;
+  sT.acc = st.tested || null;
   this.walk(ins.off + ins.len, t, sT, oT, loop);
-  const op = kind === 'F' ? '&&' : kind === 'T' ? '||' : kind === 'nullish' ? '??' : '&&';
-  const lhsExpr = (kind === 'F' || kind === 'T') ? lhs : (Jexpr.l || lhs);
   this.flush(st, out);
-  if (!oT.length && sT.acc) {
-    st.acc = { e: E.logic(op, lhsExpr, sT.acc.e), used: false };
+  const mT = [], mS = [];
+  const stay = this.clone(st);
+  this.mergeRegs(st, out, out.length, [sT, stay], [mT, mS], t);
+  if (isBool && !oT.length && !mT.length && !mS.length && sT.acc) {
+    st.acc = { e: E.logic(kind === 'F' ? '&&' : '||', raw, sT.acc.e), used: false };
   } else {
     const n = this.newVar('t');
-    out.push({ t: 'var', kind: 'let', name: n, e: lhsExpr });
+    this.mutable.add(n);
+    out.push({ t: 'var', kind: 'let', name: n, e: raw });
     if (sT.acc) oT.push({ t: 'expr', e: E.assign(E.id(n), sT.acc.e) });
-    const c = kind === 'F' ? E.id(n) : kind === 'T' ? neg(E.id(n)) : E.bin('==', E.id(n), E.lit(null));
-    out.push({ t: 'if', c, a: oT, b: null });
+    const c = kind === 'F' ? E.id(n) : kind === 'T' ? neg(E.id(n)) : { ...cont, l: E.id(n) };
+    out.push({ t: 'if', c, a: [...oT, ...mT], b: mS.length ? mS : null });
     st.acc = { e: E.id(n), used: false };
   }
   return this.idxAt(t);
@@ -629,35 +590,9 @@ P.matchForOf = function (ins, i, iterable) {
   const q = this.insns;
   const a = q[i + 1], b = q[i + 2], c = q[i + 3];
   if (!(a && starReg(a) !== null && b && b.name === 'GetNamedProperty' && c && starReg(c) !== null)) return null;
-  const h = this.handlers.find(x => x.start > ins.off && x.start < ins.off + 40 && this.parseFinallyPrologue(x.handler) && this.loopHeads && this.loopHeads.has(x.start));
+  const h = this.handlers.find(x => x.start > ins.off && x.start < ins.off + 40 && this.parseFinallyPrologue(x.handler) && this.insns[this.at.get(x.start)].name === 'LdaTrue');
   if (!h) return null;
   return { iterable, H: h.start, handler: h };
-};
-P.matchArrayDestruct = function (ins, i, iterable, st, out) {
-  const q = this.insns;
-  const a = q[i + 1], b = q[i + 2], c = q[i + 3];
-  if (!(a && starReg(a) !== null && b && b.name === 'GetNamedProperty' && c && starReg(c) !== null)) return null;
-  const h = this.handlers.find(x => x.start > ins.off && x.start < ins.off + 40 && this.parseFinallyPrologue(x.handler) && (!this.loopHeads || !this.loopHeads.has(x.start)));
-  if (!h) return null;
-  const pro = this.parseFinallyPrologue(h.handler);
-  const disp = pro && this.parseDispatch(pro.fb, pro.tok, pro.exc, pro.msg);
-  if (!disp) return null;
-  const ops = [];
-  for (let m = this.at.get(h.start); m < q.length && q[m].off < h.end; m++) {
-    if (q[m].name === 'LdaUndefined' && q[m + 1] && starReg(q[m + 1]) !== null) ops.push(starReg(q[m + 1]));
-  }
-  if (!ops.length) return null;
-  this.flush(st, out);
-  st.acc = null;
-  const names = ops.map(op => {
-    const nm = this.newVar('d');
-    st.regs.set(-7 - op, E.id(nm));
-    return nm;
-  });
-  out.push({ t: 'var', kind: 'const', name: '[' + names.join(', ') + ']', e: iterable, destruct: names });
-  if (!this.doneTry) this.doneTry = new Set();
-  this.handlers.filter(x => x.start >= h.start && x.start < disp.cont).forEach(x => this.doneTry.add(x));
-  return this.idxAt(disp.cont);
 };
 P.doForOf = function (h, st, out, loop) {
   this.commit(st, out);
@@ -666,7 +601,7 @@ P.doForOf = function (h, st, out, loop) {
   if (!pro) return null;
   const disp = this.parseDispatch(pro.fb, pro.tok, pro.exc, pro.msg);
   if (!disp) return null;
-  const jl = this.loopHeads.get(h.start);
+  const jl = this.loopHeads.get(h.start) || { off: h.end, len: 0 }; // the body may always leave the loop
   let k = this.at.get(h.start);
   while (k < this.insns.length && !/^JumpIfToBooleanTrue(Constant)?$/.test(this.insns[k].name)) k++;
   const v1 = this.insns[k + 1], v2 = this.insns[k + 2];
@@ -685,17 +620,8 @@ P.doForOf = function (h, st, out, loop) {
     }
   }
   const bodyStart = this.insns[b].off;
-  for (const r of this.regsWritten(bodyStart, jl.off)) {
-    if (itemRegs.has(r) || !st.regs.has(r) || this.vars.has(r)) continue;
-    const cur = st.regs.get(r);
-    if (!cur || cur.k === 'undef' || cur.k === 'raw') continue;
-    const live = this.firstAccessIsRead(r, bodyStart, jl.off) || this.firstAccessIsRead(r, disp.cont, this.bc.length);
-    if (!live) continue;
-    const n = this.newVar();
-    out.push({ t: 'var', kind: 'let', name: n, e: cur });
-    this.vars.set(r, n);
-    st.regs.set(r, E.id(n));
-  }
+  const needed = new Set([...this.liveAt(bodyStart), ...this.liveOut(bodyStart, jl.off), ...this.liveAt(disp.cont)]);
+  const made = this.promote([...this.regsWritten(bodyStart, jl.off)].filter(r => needed.has(r)), st, out, itemRegs);
   const item = this.newVar('e');
   const stBody = this.clone(st);
   for (const ir of itemRegs) stBody.regs.set(ir, E.id(item));
@@ -709,9 +635,10 @@ P.doForOf = function (h, st, out, loop) {
   this.finStack.pop();
   const sameH = this.handlers.filter(x => x.start >= h.start && x.start < disp.cont);
   sameH.forEach(x => this.doneTry.add(x));
-  const stmt = { t: 'forin', decl: 'const', name: item, of: true, e: fo.iterable, body };
+  const stmt = { t: 'forin', decl: 'const', name: item, of: true, isAwait: fo.isAwait, e: fo.iterable, body };
   if (ctx.label) stmt.label = ctx.label;
   out.push(stmt);
+  this.demote(made, disp.cont);
   st.acc = null;
   return this.idxAt(disp.cont);
 };
@@ -727,6 +654,8 @@ P.tryFinally = function (h, st, out, loop) {
   const fin = { tok: pro.tok, exc: pro.exc, fb: pro.fb, fb2: pro.fb2, entries: disp.entries, cont: disp.cont };
   (this.finStack = this.finStack || []).push(fin);
   this.flush(st, out);
+  const own = new Set([pro.tok, pro.exc, pro.msg].map(o => -7 - o));
+  const made = this.promote([...this.regsWritten(h.start, tryEnd)].filter(r => this.liveAt(h.handler).has(r) || this.liveAt(pro.fb).has(r)), st, out, own);
   const stT = this.clone(st); const oT = [];
   this.walk(h.start, tryEnd, stT, oT, loop);
   this.flush(stT, oT);
@@ -736,6 +665,7 @@ P.tryFinally = function (h, st, out, loop) {
   this.walk(pro.fb, disp.dispatchStart, stF, oF, loop);
   this.flush(stF, oF);
   { const base = new Map(st.regs); const insertAt = out.length; out.push({ t: 'try', body: oT, catchBody: null, finallyBody: oF }); if (!terminal(oT)) this.mergeRegs(st, out, insertAt, [stT], [oT], disp.cont, base); }
+  this.demote(made, disp.cont);
   st.acc = null;
   st.chain = stT.chain;
   return this.idxAt(disp.cont);
@@ -750,8 +680,9 @@ P.doTry = function (h, i, end, st, out, loop) {
   const sameH = this.handlers.filter(x => x.handler === h.handler);
   sameH.forEach(x => this.doneTry.add(x));
   const tryEnd = Math.max(...sameH.map(x => x.end));
-  const stT = this.clone(st); const oT = [];
   this.flush(st, out);
+  const made = this.promote([...this.regsWritten(h.start, tryEnd)].filter(r => this.liveAt(h.handler).has(r)), st, out);
+  const stT = this.clone(st); const oT = [];
   this.walk(h.start, tryEnd, stT, oT, loop);
   this.flush(stT, oT);
   const ti = this.at.get(tryEnd);
@@ -777,6 +708,6 @@ P.doTry = function (h, i, end, st, out, loop) {
   out.push(stmt);
   if (sts.length) this.mergeRegs(st, out, insertAt, sts, outs, catchEnd, sts.length === 1 ? base : undefined);
   st.acc = null;
-  if (after !== null) { st.chain = stT.chain; return this.at.get(after); }
+  if (after !== null) { this.demote(made, after); st.chain = stT.chain; return this.at.get(after); }
   return this.at.get(end) !== undefined ? this.at.get(end) : this.insns.length;
 };

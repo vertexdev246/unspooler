@@ -1,9 +1,9 @@
 'use strict';
 const { E, ID } = require('./ast');
 
-const EFFECT = new Set(['call', 'new', 'assign', 'await', 'yield']);
-const isTemp = (n) => typeof n === 'string' && n[0] === '$';
-const isParam = (n) => typeof n === 'string' && /^[ab]\d+$/.test(n);
+const EFFECT = new Set(['call', 'new', 'assign', 'await', 'yield', 'tagged']);
+const isTemp = (n) => typeof n === 'string' && /^\$(?:[a-z]+\d+|exc)$/.test(n);
+const isParam = (n) => typeof n === 'string' && /^__p\d+$/.test(n);
 const isObfName = (n) => typeof n === 'string' && /^_0x[0-9a-f]+$/i.test(n);
 const RESERVED = new Set('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static await arguments undefined NaN Infinity'.split(' '));
 
@@ -11,7 +11,7 @@ function kids(e) {
   switch (e.k) {
     case 'member': return [['obj', e.obj]];
     case 'index': return [['obj', e.obj], ['key', e.key]];
-    case 'call': return [['fn', e.fn], ...e.args.map((a, i) => [i, a])];
+    case 'tagged': case 'call': return [['fn', e.fn], ...(e.recv ? [['recv', e.recv]] : []), ...e.args.map((a, i) => [i, a])];
     case 'new': return [['fn', e.fn], ...e.args.map((a, i) => [i, a])];
     case 'bin': case 'logic': return [['l', e.l], ['r', e.r]];
     case 'un': case 'tostr': case 'spread': case 'await': return [['e', e.e]];
@@ -48,7 +48,11 @@ function stmtExprs(s) {
   const add = (obj, key) => { if (obj[key] && typeof obj[key] === 'object' && obj[key].k) r.push([obj, key]); };
   switch (s.t) {
     case 'expr': case 'return': case 'throw': add(s, 'e'); break;
-    case 'var': add(s, 'e'); break;
+    case 'field': add(s, 'key'); add(s, 'e'); break;
+    case 'var':
+      add(s, 'e');
+      if (s.pat) for (const i of Object.keys(s.pat.defs)) add(s.pat.defs, i);
+      break;
     case 'if': case 'while': case 'dowhile': add(s, 'c'); break;
     case 'for': add(s, 'c'); break;
     case 'forin': add(s, 'e'); break;
@@ -72,6 +76,7 @@ function fnBodies(e, acc) {
   if (e.k === 'fn') {
     acc.push(e.info);
     if (e.info.methods) for (const m of e.info.methods) if (m.fn && m.fn.info) acc.push(m.fn.info);
+    for (const f of [e.info.fieldsInit, e.info.staticInit]) if (f) acc.push(f);
   }
   for (const [, c] of kids(e)) fnBodies(c, acc);
 }
@@ -166,17 +171,24 @@ function foldShortCircuit(list) {
         if (a0.t === 'expr' && a0.e.k === 'assign' && a0.e.op === '=' && a0.e.target.k === 'id' && a0.e.target.name === d.name) {
           const rhs = a0.e.value;
           if (f.c.k === 'id' && f.c.name === d.name) {
-            list.splice(i, 2, { t: 'var', kind: 'const', name: d.name, e: E.logic('&&', d.e, rhs), pos: d.pos });
+            list.splice(i, 2, { t: 'var', kind: 'let', name: d.name, e: E.logic('&&', d.e, rhs), pos: d.pos });
             changed = true; break;
           }
           if (f.c.k === 'un' && f.c.op === '!' && f.c.e.k === 'id' && f.c.e.name === d.name) {
-            list.splice(i, 2, { t: 'var', kind: 'const', name: d.name, e: E.logic('||', d.e, rhs), pos: d.pos });
+            list.splice(i, 2, { t: 'var', kind: 'let', name: d.name, e: E.logic('||', d.e, rhs), pos: d.pos });
             changed = true; break;
           }
           if (f.c.k === 'bin' && f.c.op === '==' && f.c.l.k === 'id' && f.c.l.name === d.name && f.c.r.k === 'lit' && f.c.r.v === null) {
-            list.splice(i, 2, { t: 'var', kind: 'const', name: d.name, e: E.logic('??', d.e, rhs), pos: d.pos });
+            list.splice(i, 2, { t: 'var', kind: 'let', name: d.name, e: E.logic('??', d.e, rhs), pos: d.pos });
             changed = true; break;
           }
+        }
+      }
+      if (d.t === 'var' && isTemp(d.name) && f.t === 'if' && !f.b && f.a.length === 1 && d.e.k === 'id' && f.c.k === 'bin' && f.c.op === '===' && f.c.l.k === 'id' && f.c.l.name === d.name && f.c.r.k === 'undef') {
+        const a0 = f.a[0];
+        if (a0.t === 'expr' && a0.e.k === 'assign' && a0.e.op === '=' && a0.e.target.k === 'id' && a0.e.target.name === d.name) {
+          list.splice(i, 2, { t: 'var', kind: 'let', name: d.name, e: E.cond(E.bin('===', d.e, E.undef()), a0.e.value, d.e), pos: d.pos });
+          changed = true; break;
         }
       }
       if (d.t === 'decl' && d.names.length === 1 && isTemp(d.names[0]) && f.t === 'if' && f.b) {
@@ -184,7 +196,7 @@ function foldShortCircuit(list) {
         const one = (arr) => arr.length === 1 && arr[0].t === 'expr' && arr[0].e.k === 'assign' && arr[0].e.target.k === 'id' && arr[0].e.target.name === n ? arr[0].e.value : null;
         const a = one(f.a), b = one(f.b);
         if (a && b) {
-          list.splice(i, 2, { t: 'var', kind: 'const', name: n, e: { k: 'cond', c: f.c, a, b }, pos: d.pos });
+          list.splice(i, 2, { t: 'var', kind: 'let', name: n, e: { k: 'cond', c: f.c, a, b }, pos: d.pos });
           changed = true; break;
         }
       }
@@ -245,8 +257,20 @@ function reachableFirst(e, T, st) {
   }
   if (!st.found && (EFFECT.has(e.k) || (e.k === 'un' && e.op === 'delete'))) st.seenEffect = true;
 }
+/** Reads something a call or assignment could change, so it cannot move past one. */
+function readsState(e, writes) {
+  let r = false;
+  walkNoFn(e, n => { if (n.k === 'member' || n.k === 'index' || (n.k === 'id' && !(isTemp(n.name) && !(writes.get(n.name) > 0)))) r = true; });
+  return r;
+}
+/** Removing it would hide a throw or a getter call. */
+const observable = (e) => { let r = hasEff(e); walkNoFn(e, n => { if (n.k === 'member' || n.k === 'index') r = true; }); return r; };
 function replaceId(e, T, repl) {
-  return mapExpr(e, (n) => (n.k === 'id' && n.name === T ? repl : null));
+  return mapExpr(e, (n) => {
+    if (n.k === 'id' && n.name === T) return repl;
+    if (n.k === 'call' && n.recv && (n.fn.k === 'member' || n.fn.k === 'index')) delete n.recv; // obj.method() again
+    return null;
+  });
 }
 function inlineBlock(list, counts, writes) {
   for (const s of list) if (s.t !== 'fndecl') for (const b of childBlocks(s)) inlineBlock(b, counts, writes);
@@ -265,10 +289,10 @@ function inlineBlock(list, counts, writes) {
       }
       if (!ok || j >= list.length) continue;
       const cons = list[j];
-      if (!['expr', 'var', 'return', 'throw', 'if', 'switch', 'forin'].includes(cons.t)) continue;
+      if (!['expr', 'var', 'return', 'throw', 'if', 'switch', 'forin', 'field'].includes(cons.t)) continue;
       const exprs = stmtExprs(cons);
       const impure = hasEff(s.e);
-      if (impure) {
+      if (impure || readsState(s.e, writes)) {
         const st = { seenEffect: false, found: false, bad: false, cond: false };
         for (const [o, k] of exprs) { reachableFirst(o[k], s.name, st); if (st.found) break; }
         if (!st.found || st.bad) continue;
@@ -284,7 +308,7 @@ function inlineBlock(list, counts, writes) {
   for (let i = list.length - 1; i >= 0; i--) {
     const s = list[i];
     if (s.t === 'var' && isTemp(s.name) && !(counts.get(s.name) > 0)) {
-      if (hasEff(s.e)) list[i] = { t: 'expr', e: s.e, pos: s.pos }; else list.splice(i, 1);
+      if (observable(s.e)) list[i] = { t: 'expr', e: s.e, pos: s.pos }; else list.splice(i, 1);
     }
   }
 }
@@ -320,7 +344,11 @@ function foldDecls(list) {
       return !(list.some(x => x.t === 'var' && x.name === n && list.indexOf(x) > i)) || (d._keep && d._keep.has(n));
     });
   }
-  for (let i = list.length - 1; i >= 0; i--) if (list[i].t === 'decl' && !list[i].names.length) list.splice(i, 1);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].t !== 'decl') continue;
+    if (!list[i].names.length) list.splice(i, 1);
+    else if (list[i].kind === 'const') list[i].kind = 'let';
+  }
 }
 
 function foldObjectDestruct(list, counts, writes) {
@@ -385,6 +413,25 @@ function foldObjectDestruct(list, counts, writes) {
   }
 }
 
+/** `const t = x; x = t + 1` is what `t = x++` compiles to. */
+function foldPostfix(list) {
+  for (const s of list) for (const b of childBlocks(s)) foldPostfix(b);
+  for (let i = 0; i + 1 < list.length; i++) {
+    const d = list[i], a = list[i + 1];
+    if (d.t !== 'var' || !isTemp(d.name) || a.t !== 'expr' || a.e.k !== 'assign' || a.e.op !== '=' || !a.e.value.step) continue;
+    const v = a.e.value;
+    if (v.l.k !== 'id' || v.l.name !== d.name || !['id', 'member', 'index'].includes(d.e.k) || JSON.stringify(d.e) !== JSON.stringify(a.e.target)) continue;
+    list.splice(i, 2, { ...d, e: { k: 'un', op: v.op + v.op, e: d.e, post: true } });
+  }
+}
+/** Temps are `let` only when something reassigns them. */
+function fixKinds(body, writes) {
+  for (const s of body) {
+    if (s.t === 'var' && isTemp(s.name)) s.kind = writes.get(s.name) > 0 ? 'let' : 'const';
+    if (s.t !== 'fndecl') for (const b of childBlocks(s)) fixKinds(b, writes);
+  }
+}
+
 function foldCompoundAssign(body) {
   eachExprDeep(body, (o, k) => {
     o[k] = mapExpr(o[k], (n) => {
@@ -392,8 +439,8 @@ function foldCompoundAssign(body) {
         const sameTarget = JSON.stringify(n.target) === JSON.stringify(n.value.l);
         if (sameTarget) {
           const op = n.value.op;
-          if (op === '+' && n.value.r.k === 'lit' && n.value.r.v === 1) return { k: 'un', op: '++', e: n.target, post: true };
-          if (op === '-' && n.value.r.k === 'lit' && n.value.r.v === 1) return { k: 'un', op: '--', e: n.target, post: true };
+          if (n.value.step && op === '+') return { k: 'un', op: '++', e: n.target, post: true };
+          if (n.value.step && op === '-') return { k: 'un', op: '--', e: n.target, post: true };
           if (['+', '-', '*', '/', '%', '|', '&', '^', '<<', '>>', '>>>'].includes(op)) {
             return E.assign(n.target, n.value.r, op + '=');
           }
@@ -526,6 +573,7 @@ function shapeLoops(list) {
       const f = cur.body[0];
       if (f.t === 'var' && f.destruct && f.e && f.e.k === 'id' && f.e.name === cur.name) {
         cur.destruct = f.destruct;
+        cur.pat = f.pat;
         cur.name = f.name;
         cur.body.shift();
       }
@@ -580,6 +628,8 @@ function recoverParams(info) {
   const body = info.body;
   for (let i = 0; i < body.length; i++) {
     const s = body[i];
+    // parameters are bound before anything else runs
+    if (!(s.t === 'decl' || s.t === 'fndecl' || (s.t === 'var' && !hasEff(s.e)) || (s.t === 'var' && s.e.k === 'cond'))) break;
     if (s.t === 'var' && s.e && s.e.k === 'id' && isParam(s.e.name) && info.params.includes(s.e.name) && !isTemp(s.name)) {
       if (s.name.startsWith('{') && body.some((st, idx2) => idx2 !== i && usesName(st, s.e.name))) continue;
       if (isObfName(s.name)) {
@@ -592,9 +642,9 @@ function recoverParams(info) {
             for (const [o, k] of stmtExprs(st)) o[k] = mapExpr(o[k], n => {
               if (n.k === 'id' && n.name === oldName) return E.id(hintName);
               if (n.k === 'fn' && n.info?.body) {
-                if (/^a\d+$/.test(hintName) && n.info.params.includes(hintName)) {
+                if (isParam(hintName) && n.info.params.includes(hintName)) {
                   const subIdx = n.info.params.indexOf(hintName);
-                  const subNew = 'b' + subIdx;
+                  const subNew = '__p' + (100 + subIdx);
                   n.info.params[subIdx] = subNew;
                   const replSub = (subList) => {
                     for (const sst of subList) {
@@ -618,24 +668,20 @@ function recoverParams(info) {
       const idx = info.params.indexOf(s.e.name);
       info.params[idx] = s.name;
       body.splice(i, 1); i--;
-    } else if (s.t === 'var' && !isTemp(s.name) && s.e && s.e.k === 'cond' && s.e.c.k === 'bin' && s.e.c.op === '===' && s.e.c.l.k === 'id' && isParam(s.e.c.l.name) && s.e.c.r.k === 'undef' && s.e.b.k === 'id' && s.e.b.name === s.e.c.l.name && info.params.includes(s.e.c.l.name)) {
-      const { expr } = require('./ast');
-      const idx = info.params.indexOf(s.e.c.l.name);
-      info.params[idx] = `${s.name} = ${expr(s.e.a)}`;
-      body.splice(i, 1); i--;
-    } else if (s.t === 'var' && isTemp(s.name) && s.e && s.e.k === 'cond' && s.e.c.k === 'bin' && s.e.c.op === '===' && s.e.c.l.k === 'id' && isParam(s.e.c.l.name) && s.e.c.r.k === 'undef' && s.e.b.k === 'id' && s.e.b.name === s.e.c.l.name && info.params.includes(s.e.c.l.name)) {
-      const { expr } = require('./ast');
-      const idx = info.params.indexOf(s.e.c.l.name);
-      const pName = (info.name && FN_PARAM_HINTS[info.name]?.[idx]) || s.e.c.l.name;
-      info.params[idx] = `${pName} = ${expr(s.e.a)}`;
-      for (let k = i + 1; k < body.length; k++) {
-        for (const [o, key] of stmtExprs(body[k])) o[key] = replaceId(o[key], s.name, E.id(pName));
-        for (const b of childBlocks(body[k])) eachExprDeep(b, (o, key) => { o[key] = replaceId(o[key], s.name, E.id(pName)); });
-      }
+    } else if (s.t === 'var' && s.e && s.e.k === 'cond' && s.e.c.k === 'bin' && s.e.c.op === '===' && s.e.c.l.k === 'id' && isParam(s.e.c.l.name) && s.e.c.r.k === 'undef' && s.e.b.k === 'id' && s.e.b.name === s.e.c.l.name && info.params.includes(s.e.c.l.name)) {
+      const raw = s.e.c.l.name;
+      if (usesParam(s.e.a, raw) || body.some((st, k) => k !== i && usesName(st, raw))) continue;
+      const idx = info.params.indexOf(raw);
+      (info.defs = info.defs || {})[idx] = s.e.a;
+      if (isTemp(s.name)) {
+        const swap = (list) => eachExprDeep(list, (o, key) => { o[key] = replaceId(o[key], s.name, E.id(raw)); });
+        swap(body.slice(i + 1));
+      } else info.params[idx] = s.name;
       body.splice(i, 1); i--;
     }
   }
 }
+const usesParam = (e, name) => { let r = false; walkExpr(e, n => { if (n.k === 'id' && n.name === name) r = true; }); return r; };
 
 function cleanIdent(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -844,7 +890,7 @@ function inferExprName(e, map) {
     if (keys.includes('id') && keys.includes('key')) return 'keyInfo';
     return 'opts';
   }
-  if (e.k === 'fn') return 'fn';
+  if (e.k === 'fn') return e.info?.name && ID.test(e.info.name) && !RESERVED.has(e.info.name) ? e.info.name : 'fn';
   if (e.k === 'arr') return 'list';
   return null;
 }
@@ -1028,6 +1074,19 @@ function rename(info, usedOuter = new Set(), outerObfMap = new Map()) {
     }
   }));
   collect(info.body);
+  // names used by nested functions must not be captured by a new local
+  const nestedNames = (f) => {
+    const visit = (o, k) => walkExpr(o[k], n => {
+      if (n.k === 'id' && !isTemp(n.name) && !isParam(n.name) && !isObfName(n.name)) names.add(n.name);
+      if (n.k === 'fn') { nestedNames(n.info); for (const m of n.info.methods || []) nestedNames(m.fn.info); }
+    });
+    for (const p of f.params) if (!isParam(p.replace('...', ''))) names.add(p.replace('...', ''));
+    eachExprDeep(f.body, visit);
+    for (const k of Object.keys(f.defs || {})) visit(f.defs, k);
+    if (f.fieldsInit) nestedNames(f.fieldsInit);
+    if (f.staticInit) nestedNames(f.staticInit);
+  };
+  nestedNames(info);
   if (hasTokenStr.length) {
     for (const [k, v] of paramUsageHints) if (v === 'str') paramUsageHints.set(k, 'token');
   }
@@ -1086,13 +1145,14 @@ function rename(info, usedOuter = new Set(), outerObfMap = new Map()) {
   const paramMap = new Map();
   const hints = (info.name && FN_PARAM_HINTS[info.name]) || info._paramHints || null;
   (info.params || []).forEach((p, idx) => {
-    const mDef = /^([a-zA-Z_$][\w$]*)\s*=\s*(.+)$/s.exec(p);
-    const rawP = mDef ? mDef[1] : p;
-    const defRhs = mDef ? mDef[2] : null;
+    const dots = p.startsWith('...') ? '...' : '';
+    const rawP = p.slice(dots.length);
+    const def = info.defs?.[idx];
     if (!isParam(rawP) && !isObfName(rawP)) { names.add(rawP); return; }
     let cand = hints && hints[idx] ? hints[idx] : null;
     if (!cand && paramUsageHints.has(rawP)) cand = paramUsageHints.get(rawP);
-    if (!cand && defRhs === '{}') cand = 'options';
+    if (!cand && dots) cand = 'rest';
+    if (!cand && def?.k === 'obj' && !def.props.length) cand = 'options';
     if (!cand && idx === 0 && info.name) cand = inferFnNoun(info.name);
     if (!cand && info.kind && /Ctor/.test(info.kind) && idx === 0) cand = 'opts';
     if (!cand) cand = idx === 0 ? 'arg' : 'arg' + (idx + 1);
@@ -1103,7 +1163,7 @@ function rename(info, usedOuter = new Set(), outerObfMap = new Map()) {
       }
     }
     if (finalCand && !names.has(finalCand) && !RESERVED.has(finalCand)) {
-      info.params[idx] = defRhs ? `${finalCand} = ${defRhs}` : finalCand;
+      info.params[idx] = dots + finalCand;
       paramMap.set(rawP, finalCand);
       names.add(finalCand);
     } else {
@@ -1112,12 +1172,16 @@ function rename(info, usedOuter = new Set(), outerObfMap = new Map()) {
   });
 
   const obfMap = new Map(outerObfMap);
-  for (const p of (info.params || [])) if (!paramMap.has(p)) obfMap.delete(p);
+  for (const p of (info.params || [])) if (!paramMap.has(p.replace('...', ''))) obfMap.delete(p.replace('...', ''));
   for (const [oldP, newP] of paramMap) obfMap.set(oldP, newP);
   const map = new Map([...obfMap, ...paramMap]);
   const counters = {};
   const allocName = (t, base) => {
     if (map.has(t)) return map.get(t);
+    if (base && isTemp(base)) { // named after another temp: `new P()` becomes `p`
+      const other = map.get(base);
+      base = other && /^[A-Z]/.test(other) ? other[0].toLowerCase() + other.slice(1) : other;
+    }
     if (!base) base = propHints.get(t) || assignHints.get(t) || sinkHints.get(t) || (counterVars.has(t) ? 'count' : 'val');
     if (base && !RESERVED.has(base) && ID.test(base)) {
       if (!names.has(base)) { names.add(base); map.set(t, base); if (isObfName(t)) obfMap.set(t, base); return base; }
@@ -1144,7 +1208,7 @@ function rename(info, usedOuter = new Set(), outerObfMap = new Map()) {
       if (s.t === 'var' && s.destruct) {
         const isSplit = s.e && s.e.k === 'call' && s.e.fn.k === 'member' && s.e.fn.prop === 'split';
         const splitHints = s.destruct.length === 3 ? ['part1', 'part2', 'part3'] : ['part1', 'part2', 'part3', 'part4'];
-        s.destruct = s.destruct.map((n, idx) => (isTemp(n) || isObfName(n)) ? allocName(n, isSplit ? splitHints[idx] : (idx === 0 ? 'k' : 'v')) : n);
+        s.destruct = s.destruct.map((n, idx) => (isTemp(n) || isObfName(n)) ? allocName(n, propHints.get(n) || (isSplit && splitHints[idx]) || (s.pat?.rest === idx ? 'others' : 'item')) : n);
         s.name = '[' + s.destruct.join(', ') + ']';
       } else if (s.t === 'var' && (isTemp(s.name) || isObfName(s.name))) {
         let hint = propHints.get(s.name) || inferExprName(s.e, map) || assignHints.get(s.name) || sinkHints.get(s.name);
@@ -1174,12 +1238,14 @@ function rename(info, usedOuter = new Set(), outerObfMap = new Map()) {
         if (n.k === 'fn') {
           rename(n.info, names, obfMap);
           if (n.info.methods) for (const m of n.info.methods) if (m.fn && m.fn.info) rename(m.fn.info, names, obfMap);
+          for (const f of [n.info.fieldsInit, n.info.staticInit]) if (f) rename(f, names, obfMap);
         }
         return null;
       });
       if (s.t !== 'fndecl') for (const b of childBlocks(s)) fix(b);
     }
   };
+  for (const k of Object.keys(info.defs || {})) { const holder = { t: 'return', e: info.defs[k] }; fix([holder]); info.defs[k] = holder.e; }
   fix(info.body);
 }
 
@@ -1666,7 +1732,18 @@ function process(info, opts = {}) {
     foldObjectDestruct(body, c3, w3);
   }
   dropGuards(body);
+  foldPostfix(body);
+  {
+    const c = new Map(), w = new Map();
+    countIds(body, c, w);
+    inlineBlock(body, c, w);
+  }
   foldCompoundAssign(body);
+  {
+    const c = new Map(), w = new Map();
+    countIds(body, c, w);
+    fixKinds(body, w);
+  }
   shapeLoops(body);
   foldOptionalChaining(body);
   {
