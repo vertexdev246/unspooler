@@ -1,0 +1,3 @@
+class T { static #count = 0; #v; constructor(v) { this.#v = v; T.#count++; } get v() { return this.#v; } set v(x) { this.#v = x * 2; } static get count() { return T.#count; } static set count(x) { T.#count = x; } 5() { return "five"; } ["a" + "b"] = 7; static ["c" + "d"]() { return "cd"; } *it() { yield this.#v; yield* [8, 9]; } async later() { return this.#v; } }
+const t = new T(3); t.v = 5; console.log(t.v, T.count, t[5](), t.ab, T.cd(), [...t.it()]); T.count = 40; new T(1); console.log(T.count); t.later().then(v => console.log("later", v));
+class U extends T { constructor() { super(1); this.z = 2; } get v() { return "u" + super.v; } } console.log(new U().v, Object.keys(new U()));
