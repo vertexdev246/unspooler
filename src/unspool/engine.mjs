@@ -6,16 +6,23 @@
  */
 import { deobfuscate, renameCode, looksNatural, parse, generate } from "../deobf.mjs";
 import { detectObfuscator } from "../detect.mjs";
+import { devirtualizeScopeVm } from "../scopevm/index.mjs";
+import { devirtualizeStackVm } from "../pe/index.mjs";
 import { unwrapEncoding } from "../extra/encodings.mjs";
 import { loadSandbox, sameBehaviour } from "./sandbox.mjs";
+import { unwrapFunctions } from "./unwrap.mjs";
 import { unpackDynamic, execute, mayGenerateCode } from "./unpack.mjs";
 import { inlineDecoders } from "./decoders.mjs";
 import { foldConstants, inlineProxies, removeDeadBranches, unflattenSwitches, removeAntiDebug, normalizeLiterals } from "./simplify.mjs";
+import { unflattenMachines } from "./flow.mjs";
+import { splitDispatchers, splitScopeArrays, inlineObjectMakers } from "./dispatch.mjs";
+import { inlineEval, usesDirectEval, undoMixedArithmetic, removeUnusedCalculations, splitFunctionTables, inlineBoundBuiltins, removeSelfChecks, removeIdentityCalls, foldRandomTests, joinDeclarations, tidyLeftovers } from "./cleanup.mjs";
+import { settleCaches, inlineBuiltinNames, dropDummyParameters, inlineCallHelpers, removeImpossibleTests, removeIdleTimers } from "./calls.mjs";
 
 // absent until / unless the VM devirtualizer is part of the build
 const vmModule = await import("../vm/index.mjs").catch(() => null);
 
-export const LIMITS = { iterations: 40, inputBytes: 20 * 1024 * 1024, outputBytes: 40 * 1024 * 1024, timeMs: 90_000, legacyRuns: 3 };
+export const LIMITS = { iterations: 40, inputBytes: 20 * 1024 * 1024, outputBytes: 40 * 1024 * 1024, timeMs: 90_000, vmTimeMs: 20_000, legacyRuns: 3 };
 
 const PASS_TITLES = {
   unPack: "Unpack Function() packer", unStringEncoding: "Decode escaped strings", unEvalPack: "Decode eval / Function payload",
@@ -46,6 +53,35 @@ function hash(s) {
   return `${s.length}:${a >>> 0}:${b >>> 0}`;
 }
 
+/**
+ * Did a rewrite drop everything a program was seen doing? Weaker than
+ * sameBehaviour on purpose: the exact passes may remove self-defence and
+ * console blockers, which does change what the sandbox records.
+ */
+function losesProgram(before, runAfter) {
+  if (!before.ok || !before.events.length) return false;
+  const after = new Set(runAfter().events);
+  return !before.events.some((e) => after.has(e));
+}
+
+/** what an interpreter does for itself: watchdog timers, and exporting itself at the end */
+const RUNTIME_TIMER = /^set(Timeout|Interval)\(fn\b/;
+const RUNTIME_EXPORT = "module.exports = [function]";
+
+/**
+ * The events of an interpreter's run that the lifted program no longer has,
+ * or null if they are not all the interpreter's own.
+ */
+function runtimeEvents(before, after) {
+  const dropped = [];
+  let i = 0;
+  before.forEach((e, at) => {
+    if (e === after[i]) i++;
+    else dropped.push(at === before.length - 1 && e === RUNTIME_EXPORT ? e : RUNTIME_TIMER.test(e) ? e : null);
+  });
+  return i === after.length && !dropped.includes(null) ? dropped : null;
+}
+
 const clean = (code) => generate(parse(code));
 
 /**
@@ -61,6 +97,10 @@ export async function unspool(input, options = {}) {
   let stats = {};
   let disassembly = null;
   let vmFailure = null;
+  let vmGaveUp = false; // hit its limit once; later iterations would only hit it again
+  let scopeVmFailure = null;
+  let stackVmFailure = null;
+  let stackVmTime = limits.vmTimeMs; // what all attempts together may take
   const QuickJS = await loadSandbox();
   const onStep = options.onStep || (() => {});
 
@@ -118,9 +158,62 @@ export async function unspool(input, options = {}) {
     detected ||= detectObfuscator(code).best?.id ?? null;
 
     // 1. virtual machine: recover the program from its bytecode
-    if (vmModule && ast && vmModule.isJsConfuserVm(code)) {
+    if (ast) {
+      const r = devirtualizeScopeVm(code, { QuickJS });
+      if (r.stats.ok && accept(r.code)) {
+        record("Devirtualize bytecode", "vm", `a stack machine that runs ${r.stats.instructions} bytecode instructions was found; what each opcode does was read from its handler and the bytecode was lifted back to JavaScript`, code, r.code);
+        code = r.code;
+        disassembly ||= r.disassembly;
+        notes.push(...r.notes);
+        scopeVmFailure = null;
+        recovered = legacyDirty = true; // names are stored in the bytecode
+        continue;
+      }
+      // later iterations see a rewritten interpreter, so the first reason counts
+      if (r.notes.length && !r.stats.ok) {
+        scopeVmFailure ||= r.notes;
+        disassembly ||= r.disassembly || null;
+      }
+    }
+
+    // any other interpreter: specialize it to its bytecode
+    if (ast && stackVmTime > 0) {
+      const from = Date.now();
+      const r = devirtualizeStackVm(code, { deadline: Math.min(started + limits.timeMs, from + stackVmTime) });
+      stackVmTime -= Date.now() - from;
+      if (r.stats.ok && r.code !== code) {
+        const before = run(code);
+        const after = run(r.code);
+        // a run that was cut short can only vouch for what it got to do
+        const cut = before.timedOut || !!before.error;
+        const dropped = after.timedOut && !before.timedOut ? null : runtimeEvents(before.events, cut ? after.events.slice(0, before.events.length) : after.events);
+        if (r.stats.doubtful && (cut || !dropped || !after.events.length)) {
+          // an ordinary loop
+        } else if (!dropped) {
+          stackVmFailure ||= ["VM devirtualization: the lifted program behaved differently in the sandbox and was discarded"];
+          stackVmTime = 0;
+        } else if (accept(r.code)) {
+          record("Devirtualize bytecode", "vm", `an interpreter was found and run symbolically over its bytecode, which leaves the program it was running${cut || !before.events.length ? "" : "; behaviour unchanged in the sandbox"}`, code, r.code);
+          code = r.code;
+          notes.push(...r.notes);
+          if (cut || !before.events.length) notes.push("the original showed too little in the sandbox to verify the lifted program against it");
+          if (dropped.some((e) => e.startsWith("module"))) notes.push("the interpreter's own `module.exports` was dropped with it");
+          if (dropped.some((e) => e.startsWith("set"))) notes.push("the interpreter's own timers, which watch for debuggers, were dropped with it");
+          stackVmFailure = null;
+          legacyDirty = true;
+          // functions that were compiled one by one may come up one by one, and
+          // the names around them are still the obfuscator's
+          if (!r.stats.inline) { recovered = true; stackVmTime = 0; }
+          continue;
+        }
+      } else if (r.notes.length) stackVmFailure ||= r.notes;
+    }
+
+    // js-confuser's register machine, which has a lifter of its own
+    if (vmModule && ast && !vmGaveUp && vmModule.isJsConfuserVm(code)) {
       try {
-        const r = vmModule.devirtualize(code, { rename: false });
+        const r = vmModule.devirtualize(code, { rename: false, deadline: Math.min(started + limits.timeMs, Date.now() + limits.vmTimeMs) });
+        vmGaveUp = !!r.stats?.limited;
         const lifted = r.code && r.code !== code;
         // a failure is only worth reporting if nothing else explains the code
         if (lifted) notes.push(...(r.notes || []));
@@ -141,13 +234,26 @@ export async function unspool(input, options = {}) {
     if (legacyDirty && legacyRuns < limits.legacyRuns) {
       legacyRuns++;
       legacyDirty = false;
-      const passes = [];
-      try {
-        const r = deobfuscate(code, {
+      let passes = [];
+      const reverse = (extra) => {
+        passes = [];
+        return deobfuscate(code, {
           rename: false,
           companions: options.companions,
           onPass: (name, did, snapshot) => passes.push({ name, did, code: snapshot() }),
+          ...extra,
         });
+      };
+      try {
+        let r = reverse();
+        if (r.code !== code && losesProgram(run(code), () => run(r.code))) {
+          r = reverse({ keepCalls: true });
+          if (losesProgram(run(code), () => run(r.code))) {
+            notes.push("known-obfuscator passes: a rewrite removed what the program does in the sandbox and was discarded");
+            passes = [];
+            r = { code, errors: r.errors, stats: {}, virtualized: r.virtualized };
+          }
+        }
         errors = r.errors;
         virtualized = r.virtualized ?? null;
         for (const [k, v] of Object.entries(r.stats || {})) stats[k] = v;
@@ -189,17 +295,47 @@ export async function unspool(input, options = {}) {
 
     // 4. generic, behaviour-preserving techniques
     const evidence = !!detected || steps.length > 0 || OBFUSCATION_EVIDENCE.test(code);
-    const context = { QuickJS, evidence, isMachineName };
+    const context = { QuickJS, evidence, isMachineName, notes };
     const techniques = [
+      ["unwrap-functions", /=>/, (a) => unwrapFunctions(a, { deadline: started + limits.timeMs })],
+      ["inline-eval", /\beval\s*\(\s*["'`]/, inlineEval],
+      ["dispatcher", /\bswitch\b/, splitDispatchers],
+      ["scope-arrays", /=\s*\[\s*\]/, splitScopeArrays],
+      ["object-makers", /\[\s*\d+\s*,/, inlineObjectMakers],
       ["constant-folding", /["'`\d[\]]/, foldConstants],
+      ["first-use-values", /\|\|\s*\(/, settleCaches],
+      ["builtins", /=\s*(\/|[A-Z]\w+[.[])/, inlineBuiltinNames],
+      ["impossible-tests", /[!=]==?/, removeImpossibleTests],
       ["dead-code", /\bif\b|\?|&&|\|\||\bwhile\b|\breturn\b|\bbreak\b|\bcontinue\b|\bthrow\b/, removeDeadBranches],
       ["string-decoder", /[\w$\]]\s*\(\s*(-\s*)?[\d"'!)]/, inlineDecoders],
       ["proxy-inlining", /./, inlineProxies],
+      ["dummy-parameters", /=/, dropDummyParameters],
+      ["call-wrappers", /\(/, inlineCallHelpers],
       ["control-flow", /\bswitch\b/, unflattenSwitches],
+      ["control-flow", /\bswitch\b/, unflattenMachines],
+      ["arithmetic", /[&|]/, undoMixedArithmetic],
+      ["dead-code", /\brandom\b/, foldRandomTests],
+      ["function-table", /\[\s*function\b/, splitFunctionTables],
+      ["bound-builtins", /\bbind\b/, inlineBoundBuiltins],
+      ["identity-calls", /\(\s*[\w$\u0080-\uffff]+\s*\(\s*[[{]/, removeIdentityCalls],
+      ["unused-code", /./, removeUnusedCalculations],
       ["anti-debug", /debugger/, removeAntiDebug],
-      ["literals", /\\[xu]|\[\s*["']|0[xXbBoO][0-9a-fA-F]/, normalizeLiterals],
+      ["literals", /\\[xu]|\bnew RegExp\b|\[\s*["']|0[xXbBoO][0-9a-fA-F]/, normalizeLiterals],
+      ["declarations", /\b(var|let)\s+[\w$]+\s*[,;]/, joinDeclarations],
+      ["tidy", /./, tidyLeftovers],
     ];
     let progressed = false;
+    // timers and warnings show in the sandbox, so this is not compared there
+    const cleared = /\b(now|navigator|toString|setInterval|setTimeout)\b/.test(code) ? removeSelfChecks(ast, context) ?? removeIdleTimers(ast, context) : null;
+    if (cleared) {
+      const next = clean(generate(ast));
+      if (accept(next)) {
+        record(cleared.title, "anti-debug", cleared.why, code, next);
+        code = next;
+        continue;
+      }
+      ast = parse(code);
+    }
     for (const [technique, hint, apply] of techniques) {
       if (!hint.test(code)) continue;
       let result;
@@ -239,9 +375,13 @@ export async function unspool(input, options = {}) {
   }
 
   // readable names last, so every step before it can be compared by name
-  const rename = recovered ? options.rename === true : options.rename !== false;
+  let rename = recovered ? options.rename === true : options.rename !== false;
   let final = code;
   try {
+    if (rename && /\beval\s*\(|\bwith\s*\(/.test(code) && usesDirectEval(parse(code))) {
+      rename = false;
+      notes.push("names were kept, because `eval` may look variables up by name");
+    }
     if (rename) {
       const r = renameCode(code, detected);
       final = r.code;
@@ -262,6 +402,13 @@ export async function unspool(input, options = {}) {
   if (vmFailure && !steps.some((s) => s.technique !== "rename")) {
     residual.push("a virtual machine could not be lifted");
     notes.push(...vmFailure);
+  }
+  if (scopeVmFailure) {
+    residual.push("a virtual machine could not be lifted");
+    notes.push(...scopeVmFailure);
+  } else if (stackVmFailure && (detected || steps.length)) {
+    residual.push("a virtual machine could not be lifted");
+    notes.push(...stackVmFailure);
   }
   let trace = null;
   if (options.trace === true || (options.trace !== false && residual.length)) {

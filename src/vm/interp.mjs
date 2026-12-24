@@ -43,8 +43,9 @@ export const atobPure = (s) => {
 };
 
 export class Interp {
-  constructor({ maxSteps = 5e7 } = {}) {
+  constructor({ maxSteps = 5e7, deadline = Infinity } = {}) {
     this.budget = maxSteps;
+    this.deadline = deadline; // Date.now() value; one step can be slow, so steps alone do not bound time
     // hooks filled in by the machine layer
     this.regs = null;       // the VM's flat slot array
     this.code = null;       // the VM's bytecode array
@@ -60,6 +61,7 @@ export class Interp {
 
   tick() {
     if (--this.budget < 0) throw new LimitError("VM analysis step limit exceeded");
+    if ((this.budget & 255) === 0 && Date.now() > this.deadline) throw new LimitError("VM analysis time limit exceeded");
   }
 
   makeBuiltins() {

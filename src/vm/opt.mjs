@@ -102,7 +102,10 @@ const varsIn = (e, out = []) => {
   if (!(e instanceof Sym)) return out;
   if (e.k === "var") out.push(e.v);
   else if (e.k === "closure") out.push(...e.fn.captured);
-  else for (const c of children(e)) varsIn(c, out);
+  else {
+    if (e.k === "assign") out.push(e.v);
+    for (const c of children(e)) varsIn(c, out);
+  }
   return out;
 };
 
@@ -118,8 +121,9 @@ export class Var {
 /**
  * Turn register reads/writes of one function into variables: defs and uses that
  * reach each other share a variable, captured registers stay a single one.
+ * `made(variable, register)` is told about each of them.
  */
-export function buildVariables(fn) {
+export function buildVariables(fn, made = null) {
   const { cfg } = fn;
   const captured = new Set();
   const scan = (e) => walk(e, (n) => {
@@ -250,6 +254,7 @@ export function buildVariables(fn) {
     if (!v) {
       v = new Var(fn);
       v.captured = captured.has(defs[root]);
+      made?.(v, defs[root]);
       vars.set(root, v);
     }
     return v;
@@ -304,7 +309,7 @@ function removable(e) {
 /** depends only on constants and plain locals, so it may move past effects */
 function movable(e) {
   if (!(e instanceof Sym)) return true;
-  if (e.k === "var") return !e.v.captured;
+  if (e.k === "var") return !e.v.captured || !!e.v.stable; // stable: set once, before anything can read it
   if (e.k === "this") return true;
   if (e.k === "bin" && e.op !== "in" && e.op !== "instanceof") return movable(e.a) && movable(e.b) && primitiveish(e.a) && primitiveish(e.b);
   if (e.k === "un") return e.op === "!" || e.op === "typeof" || e.op === "void" ? movable(e.a) : movable(e.a) && primitiveish(e.a);
@@ -329,6 +334,7 @@ export function removeDead(fns) {
         if (s.t === "set") {
           if (!defs.has(s.dst)) defs.set(s.dst, []);
           defs.get(s.dst).push(s);
+          if (s.dst.keep) mark(sym("var", { v: s.dst }));
           if (!removable(s.val)) mark(s.val);
         } else for (const k of STMT_FIELDS) if (s[k] !== undefined) mark(s[k]);
       }
@@ -578,7 +584,7 @@ export function inlineExpressions(fns) {
         // the rest must be a suffix of the stack consumed in order
         const early = [];
         for (const ev of events) {
-          if (ev.effect || (ev.v !== undefined && ev.v.captured)) break;
+          if (ev.effect || (ev.v !== undefined && ev.v.captured && !ev.v.stable)) break;
           if (ev.v !== undefined) early.push(ev.v);
         }
         const order = early.filter((v) => pending.some((p) => p.v === v));

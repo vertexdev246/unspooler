@@ -12,7 +12,7 @@ import { evaluateBatch } from "./sandbox.mjs";
 
 const MUTATORS = new Set(["push", "pop", "shift", "unshift", "splice", "reverse", "sort", "fill", "set", "add", "delete"]);
 const MAX_CALLS = 20000;
-const DECODER_HINT = /fromCharCode|charCodeAt|\batob\b|decodeURIComponent|unescape|\.split\(|\.shift\(|\[\s*["']/;
+const DECODER_HINT = /fromCharCode|charCodeAt|\batob\b|decodeURIComponent|unescape|\.split\(|\.shift\(|\[\s*["']|["'`]\s*\[[^;]*\^/;
 
 const isStatementInList = (p) => Array.isArray(p.container) && p.listKey === "body";
 /** the enclosing statement (member of a statement list) */
@@ -51,7 +51,8 @@ function outsideBindings(statement) {
   const visit = (p, name) => {
     const b = p.scope.getBinding(name);
     if (!b) {
-      if (!SAFE_GLOBALS.has(name)) ok = false;
+      const plain = name === "Function" && p.parentPath.isMemberExpression() && p.key === "object" && t.isIdentifier(p.parent.property, { name: "prototype" });
+      if (!SAFE_GLOBALS.has(name) && !plain) ok = false;
       return;
     }
     if (!b.path.find((q) => q.node === root)) out.add(b);
@@ -76,7 +77,7 @@ function outsideBindings(statement) {
 }
 
 /** statements needed to evaluate `binding`, or null if it cannot be isolated */
-function closureOf(binding, cache) {
+export function closureOf(binding, cache) {
   if (cache.has(binding)) return cache.get(binding);
   const statements = new Map(); // node -> path
   const bindings = new Set();
@@ -128,7 +129,7 @@ function closureOf(binding, cache) {
   return result;
 }
 
-const constantArg = (n) => isLiteralNode(n) || (t.isBinaryExpression(n) && constantArg(n.left) && constantArg(n.right));
+const constantArg = (n) => isLiteralNode(n) || t.isBigIntLiteral(n) || (t.isBinaryExpression(n) && constantArg(n.left) && constantArg(n.right));
 
 /** follow `var alias = decoder;` */
 function resolveFunction(binding, depth = 0) {
@@ -142,8 +143,45 @@ function resolveFunction(binding, depth = 0) {
   return null;
 }
 
+/** `var n = decoder; … n(1)` -> `decoder(1)`: local aliases reuse the same few names */
+function unalias(root) {
+  let changed = false;
+  root.traverse({
+    CallExpression(p) {
+      const { callee, arguments: args } = p.node;
+      if (!t.isIdentifier(callee) || !args.length || !args.every(constantArg)) return;
+      let binding = p.scope.getBinding(callee.name);
+      const first = binding;
+      for (let depth = 0; binding && depth < 8; depth++) {
+        const d = binding.path;
+        if (!d.isVariableDeclarator() || !t.isIdentifier(d.node.id) || !t.isIdentifier(d.node.init) || binding.constantViolations.length) break;
+        binding = d.scope.getBinding(d.node.init.name);
+      }
+      if (!binding || binding === first || !binding.path.isFunctionDeclaration() || binding.constantViolations.length) return;
+      const { name } = binding.identifier;
+      if (p.scope.getBinding(name) !== binding) return;
+      p.node.callee = t.identifier(name);
+      changed = true;
+    },
+  });
+  return changed;
+}
+
+/** `var a = f, b = {…};` -> one statement each, so that each can be taken alone */
+function splitDeclarations(root) {
+  root.traverse({
+    VariableDeclaration(p) {
+      if (p.node.declarations.length < 2 || !isStatementInList(p)) return;
+      p.replaceWithMultiple(p.node.declarations.map((d) => t.variableDeclaration(p.node.kind, [d])));
+    },
+  });
+}
+
 export function inlineDecoders(ast, { QuickJS, isMachineName }) {
-  const root = programPath(ast);
+  let root = programPath(ast);
+  splitDeclarations(root);
+  root = programPath(ast, true);
+  if (unalias(root)) root = programPath(ast, true);
   const closures = new Map();
   const sites = [];
   root.traverse({
@@ -155,6 +193,18 @@ export function inlineDecoders(ast, { QuickJS, isMachineName }) {
     },
   });
   if (!sites.length) return null;
+
+  // a program's own hash or checksum also takes a constant now and then, but it
+  // is mostly given data; a decoder is given constants all over the program
+  const constantCalls = new Map(); // binding -> distinct constant calls
+  for (const s of sites) {
+    const b = s.path.scope.getBinding(s.name);
+    if (!constantCalls.has(b)) constantCalls.set(b, new Set());
+    constantCalls.get(b).add(generate(s.path.node, { compact: true, comments: false }));
+  }
+  const isProgramLogic = (b) =>
+    constantCalls.get(b).size < 3 &&
+    b.referencePaths.some((r) => r.key === "callee" && r.parentPath.isCallExpression() && !r.parentPath.node.arguments.every(constantArg) && !r.findParent((p) => p.scope === b.path.scope && p.isFunction()));
 
   const statements = new Map();
   const declared = new Map(); // name -> binding, the flattened setup must be unambiguous
@@ -178,7 +228,7 @@ export function inlineDecoders(ast, { QuickJS, isMachineName }) {
     return ok;
   };
 
-  const chosen = sites.filter((s) => admit(s.binding) && declared.get(s.name) === s.path.scope.getBinding(s.name) && !within(s.path, statements));
+  const chosen = sites.filter((s) => !isProgramLogic(s.path.scope.getBinding(s.name)) && admit(s.binding) && declared.get(s.name) === s.path.scope.getBinding(s.name) && !within(s.path, statements));
   if (!chosen.length) return null;
 
   // outermost statements only, in source order

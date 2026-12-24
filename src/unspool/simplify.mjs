@@ -23,6 +23,7 @@ function mayBeConstant(n, depth = 0) {
     case "ConditionalExpression": return [n.test, n.consequent, n.alternate].every((x) => mayBeConstant(x, depth + 1));
     case "MemberExpression": return mayBeConstant(n.object, depth + 1) && (!n.computed || mayBeConstant(n.property, depth + 1));
     case "CallExpression": return (n.callee.type === "MemberExpression" || n.callee.type === "Identifier" || t.isFunction(n.callee)) && mayBeConstant(n.callee, depth + 1) && n.arguments.every((a) => mayBeConstant(a, depth + 1));
+    case "NewExpression": return t.isIdentifier(n.callee, { name: "RegExp" }) && n.arguments.every((a) => mayBeConstant(a, depth + 1));
     default: return false;
   }
 }
@@ -41,6 +42,7 @@ export function foldConstants(ast, { QuickJS, evidence }) {
   const found = [];
   root.traverse({
     Expression(p) {
+      if (p.isNewExpression()) return; // an object, only useful inside a larger constant
       if (found.length >= 20000 || !mayBeConstant(p.node) || !worthFolding(p.node, evidence)) return;
       // not where the value's identity or `this` matters
       if ((p.key === "callee" && (p.parentPath.isCallExpression() || p.parentPath.isNewExpression())) || (p.key === "left" && p.parentPath.isAssignmentExpression())) return;
@@ -162,8 +164,8 @@ export function inlineProxies(ast, { isMachineName, evidence }) {
     const init = p.isFunctionDeclaration() ? p.node : p.node.init;
     const refs = b.referencePaths.filter((r) => !r.removed);
     if (!init || !refs.length) continue;
-    // `var` is undefined above its declaration
-    const after = (r) => p.isFunctionDeclaration() || r.node.start === undefined || p.node.end === undefined || r.node.start >= p.node.end;
+    // `var` is undefined above its declaration; `const` cannot be read there at all
+    const after = (r) => p.isFunctionDeclaration() || (b.kind === "const" && r.scope.getFunctionParent() !== p.scope.getFunctionParent()) || r.node.start === undefined || p.node.end === undefined || r.node.start >= p.node.end;
     if (!refs.every(after)) continue;
 
     if (isLiteralNode(init)) {
@@ -228,12 +230,23 @@ export function inlineProxies(ast, { isMachineName, evidence }) {
 
 /* ----------------------------------------------- opaque predicates, dead code */
 
-const hoists = (node) => {
-  let found = false;
-  t.traverseFast(node, (n) => {
-    if ((n.type === "VariableDeclaration" && n.kind === "var") || n.type === "FunctionDeclaration") found = true;
-  });
-  return found;
+/** does removing `node` take away a declaration that code outside it still uses? */
+const hoists = (node, scope) => {
+  const names = new Set();
+  let unknown = false;
+  (function walk(n) {
+    if (t.isFunctionDeclaration(n)) return void names.add(n.id.name);
+    if (t.isFunction(n)) return;
+    if (t.isVariableDeclaration(n, { kind: "var" })) for (const id of Object.keys(t.getBindingIdentifiers(n))) names.add(id);
+    for (const k of t.VISITOR_KEYS[n.type] ?? []) for (const c of [].concat(n[k])) if (c) walk(c);
+  })(node);
+  const inside = (p) => !!p.find((q) => q.node === node);
+  for (const name of names) {
+    const b = scope.getBinding(name);
+    if (!b) unknown = true;
+    else if (inside(b.path) && ![...b.referencePaths, ...b.constantViolations].every(inside)) unknown = true;
+  }
+  return unknown;
 };
 const lexical = (body) => body.some((s) => t.isFunctionDeclaration(s) || t.isClassDeclaration(s) || (t.isVariableDeclaration(s) && s.kind !== "var"));
 
@@ -254,7 +267,7 @@ export function removeDeadBranches(ast) {
         const v = literalTruth(p.node.test);
         if (v === null) return;
         const dead = v ? p.node.alternate : p.node.consequent;
-        if (dead && hoists(dead)) return;
+        if (dead && hoists(dead, p.scope)) return;
         branches++;
         replaceWithBranch(p, v ? p.node.consequent : p.node.alternate);
       },
@@ -277,7 +290,7 @@ export function removeDeadBranches(ast) {
       },
     },
     WhileStatement(p) {
-      if (literalTruth(p.node.test) !== false || hoists(p.node.body)) return;
+      if (literalTruth(p.node.test) !== false || hoists(p.node.body, p.scope)) return;
       branches++;
       p.remove();
     },
@@ -285,7 +298,7 @@ export function removeDeadBranches(ast) {
       const list = p.node.body || p.node.consequent;
       const cut = list.findIndex((s) => t.isReturnStatement(s) || t.isThrowStatement(s) || t.isBreakStatement(s) || t.isContinueStatement(s));
       if (cut < 0) return;
-      const keep = list.filter((s, i) => i <= cut || hoists(s) || lexical([s]));
+      const keep = list.filter((s, i) => i <= cut || hoists(s, p.scope) || lexical([s]));
       unreachable += list.length - keep.length;
       if (keep.length !== list.length) list.splice(0, list.length, ...keep);
     },
@@ -466,6 +479,21 @@ export function normalizeLiterals(ast, { evidence }) {
   if (!evidence) return null;
   let escapesCleared = 0;
   let members = 0;
+  let patterns = 0;
+  programPath(ast).traverse({
+    NewExpression(p) {
+      const { callee, arguments: args } = p.node;
+      if (!t.isIdentifier(callee, { name: "RegExp" }) || p.scope.getBinding("RegExp") || !args.length || args.length > 2 || !args.every((a) => t.isStringLiteral(a)) || !args[0].value) return;
+      let made;
+      try {
+        made = new RegExp(args[0].value, args[1]?.value ?? "");
+      } catch {
+        return; // the program is meant to fail here
+      }
+      p.replaceWith(t.regExpLiteral(made.source, made.flags));
+      patterns++;
+    },
+  });
   t.traverseFast(ast.program, (n) => {
     if ((n.type === "StringLiteral" || n.type === "NumericLiteral") && n.extra?.raw) {
       if (n.type === "StringLiteral" ? /\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{)/.test(n.extra.raw) : /^0[xXbBoO]/.test(n.extra.raw)) {
@@ -478,5 +506,5 @@ export function normalizeLiterals(ast, { evidence }) {
       members++;
     }
   });
-  return escapesCleared || members ? { title: "Decode escapes and property names", why: `${escapesCleared} hex / unicode escaped literal(s), ${members} bracket property access(es)` } : null;
+  return escapesCleared || members || patterns ? { title: "Decode escapes and property names", why: `${escapesCleared} hex / unicode escaped literal(s), ${members} bracket property access(es), ${patterns} regular expression(s) built from text` } : null;
 }

@@ -22,6 +22,12 @@ export class CodeGen {
 
   name(v) {
     if (v.isArguments) return "arguments";
+    if (!v.name && v.hint && !RESERVED.has(v.hint)) {
+      let name = v.hint;
+      for (let n = 2; this.taken.has(name); n++) name = `${v.hint}_${n}`;
+      this.taken.add(name);
+      v.name = name;
+    }
     if (!v.name) v.name = this.fresh(v.param >= 0 ? "p" : v.holdsFunction ? "f" : "v");
     return v.name;
   }
@@ -58,6 +64,10 @@ export class CodeGen {
       case "logic": return t.logicalExpression(e.op, x(e.a), x(e.b));
       case "sel": return t.conditionalExpression(x(e.c), x(e.a), x(e.b));
       case "un": return t.unaryExpression(e.op, x(e.a));
+      case "await": return t.awaitExpression(x(e.a));
+      case "spread": return t.spreadElement(x(e.a));
+      case "assign": return t.assignmentExpression("=", this.target(e.v), x(e.val));
+      case "regex": return t.regExpLiteral(e.source, e.flags);
       case "member": return this.member(x(e.obj), e.key);
       case "delete": return t.unaryExpression("delete", this.member(x(e.obj), e.key));
       case "mcall": return t.callExpression(this.member(x(e.thisv), e.key), args(e));
@@ -87,7 +97,7 @@ export class CodeGen {
           t.variableDeclaration("var", [t.variableDeclarator(k, t.arrayExpression([]))]),
           t.forInStatement(t.variableDeclaration("var", [t.variableDeclarator(p)]), o,
             t.expressionStatement(t.callExpression(t.memberExpression(k, t.identifier("push")), [p]))),
-          t.returnStatement(t.objectExpression([t.objectProperty(t.identifier("k"), k), t.objectProperty(t.identifier("i"), t.numericLiteral(0))])),
+          t.returnStatement(e.list ? k : t.objectExpression([t.objectProperty(t.identifier("k"), k), t.objectProperty(t.identifier("i"), t.numericLiteral(0))])),
         ]);
         return t.callExpression(t.functionExpression(null, [o], body), [x(e.src)]);
       }
@@ -156,7 +166,10 @@ export class CodeGen {
     const { params, body } = this.body(fn);
     this.catches = catches;
     fn.emitting = false;
-    return t.functionExpression(null, params, t.blockStatement(body));
+    const { arrow, async } = fn.info;
+    if (!arrow) return t.functionExpression(null, params, t.blockStatement(body), false, !!async);
+    const only = body.length === 1 && body[0].type === "ReturnStatement" ? body[0].argument : null;
+    return t.arrowFunctionExpression(params, only ?? t.blockStatement(body), !!async);
   }
 }
 
@@ -220,7 +233,7 @@ function declare(body, fn, gen) {
     const { left, right } = s.expression;
     pending.delete(v);
     if (right.type === "FunctionExpression" && v.defs === 1) {
-      body[i] = t.functionDeclaration(left, right.params, right.body);
+      body[i] = t.functionDeclaration(left, right.params, right.body, false, right.async);
     } else body[i] = t.variableDeclaration("var", [t.variableDeclarator(left, right)]);
   }
   if (pending.size) {

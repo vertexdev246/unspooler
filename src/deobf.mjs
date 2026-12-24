@@ -3371,7 +3371,7 @@ pass("unParameterPacking", (ast, ctx) => {
 /* ================================================================== *
  * 10. GC: drop machinery with no references (pure initializers only)   *
  * ================================================================== */
-pass("gc", (ast, ctx) => {
+pass("gc", (ast, ctx, options) => {
   recrawl(ast);
   let changed = true;
   let cycles = 0;
@@ -3439,6 +3439,8 @@ pass("gc", (ast, ctx) => {
       init.right.properties.length === 0
     )
       return true; // `getGlobal() || {}` machinery
+    // `var unused = run();` may be the whole program: see deobfuscate's keepCalls
+    if (options.keepCalls && (t.isCallExpression(init) || t.isNewExpression(init))) return false;
     if (t.isCallExpression(init)) {
       // zero-ref var with call init: `getGlobal()` chains & IIFEs only —
       // require()/require.resolve() load modules (a real side effect) and
@@ -3757,6 +3759,11 @@ export function runAllPasses(ast, ctx, options = {}) {
     runPass(name, fn, ctx);
   }
 }
+/**
+ * `options.keepCalls`: keep `var unused = f()` instead of treating the call as
+ * leftover obfuscator machinery. The engine asks for it when removing such a
+ * call turned out to remove what the program does.
+ */
 export function deobfuscate(code, options = {}) {
   // JSFuck input (only []()!+) cannot go through Babel meaningfully: recover
   // the program inside it first (safely, without executing it), then run the

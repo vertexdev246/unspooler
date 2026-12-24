@@ -1,7 +1,7 @@
 {
   "name": "unspooler",
   "version": "1.0.0",
-  "description": "Unspooler \u2014 an in-browser JavaScript deobfuscator. Unspools obfuscated code step by step (strings, control flow, packers, VM bytecode, .jsc / .asar), entirely client-side.",
+  "description": "Unspooler — an in-browser JavaScript deobfuscator. Unspools obfuscated code step by step (strings, control flow, packers, VM bytecode, .jsc / .asar), entirely client-side.",
   "type": "module",
   "license": "MIT",
   "scripts": {
@@ -16,6 +16,7 @@
     "@babel/parser": "^8.1.0",
     "@babel/traverse": "^8.1.0",
     "@babel/types": "^8.1.0",
+    "@fontsource-variable/hanken-grotesk": "^5.3.1",
     "buffer": "^6.0.3",
     "esbuild": "^0.24.2",
     "fflate": "^0.8.2",

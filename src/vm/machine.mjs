@@ -67,10 +67,10 @@ function fnRecord(closure) {
 }
 
 export class Machine {
-  constructor(ast, { maxSteps } = {}) {
+  constructor(ast, { maxSteps, deadline } = {}) {
     const loop = findDispatchLoop(ast);
     if (!loop) throw new DecodeError("no VM dispatch loop found");
-    const I = (this.I = new Interp({ maxSteps }));
+    const I = (this.I = new Interp({ maxSteps, deadline }));
     I.haltLoop = loop;
     const run = I.program(ast);
     let halt = null;

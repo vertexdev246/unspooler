@@ -1,10 +1,14 @@
 /** Readable listing of decoded instructions, generated from their effects. */
 import { Sym, children } from "./sym.mjs";
 
-export function show(e) {
+export function show(e, show = showDefault) {
   if (!(e instanceof Sym)) return typeof e === "string" ? JSON.stringify(e.length > 60 ? e.slice(0, 57) + "..." : e) : String(e);
   switch (e.k) {
     case "reg": return "r" + e.i;
+    case "name": return e.name;
+    case "await": case "spread": return (e.k === "await" ? "await " : "...") + show(e.a);
+    case "regex": return `/${e.source}/${e.flags}`;
+    case "mcall": return `${show(e.thisv)}[${show(e.key)}](${e.args.map((a) => show(a)).join(", ")})`;
     case "glob": return e.name;
     case "up": return "up" + e.i;
     case "this": return "this";
@@ -14,17 +18,20 @@ export function show(e) {
     case "member": return `${show(e.obj)}[${show(e.key)}]`;
     case "delete": return `delete ${show(e.obj)}[${show(e.key)}]`;
     case "call": {
-      const a = e.spread !== undefined ? "..." + show(e.spread) : e.args.map(show).join(", ");
+      const a = e.spread !== undefined ? "..." + show(e.spread) : e.args.map((a) => show(a)).join(", ");
       return `${show(e.fn)}(${a})` + (e.thisv === null ? "" : ` this=${show(e.thisv)}`);
     }
-    case "new": return `new ${show(e.fn)}(${e.spread !== undefined ? "..." + show(e.spread) : e.args.map(show).join(", ")})`;
-    case "arr": return `[${e.elems.map(show).join(", ")}]`;
+    case "new": return `new ${show(e.fn)}(${e.spread !== undefined ? "..." + show(e.spread) : e.args.map((a) => show(a)).join(", ")})`;
+    case "arr": return `[${e.elems.map((a) => show(a)).join(", ")}]`;
     case "obj": return `{${e.entries.map(([k, v]) => show(k) + ": " + show(v)).join(", ")}}`;
-    case "fn": return `closure @${e.info.startPc} (params=${e.info.paramCount}, regs=${e.info.regCount})`;
+    case "fn": if (e.info.params) return `function ${e.info.name}(${e.info.params.join(", ")}) @${e.info.startPc}`;
+      return `closure @${e.info.startPc} (params=${e.info.paramCount}, regs=${e.info.regCount})`;
     case "forin": return `keys(${show(e.src)})`;
-    default: return e.k + "(" + children(e).map(show).join(", ") + ")";
+    default: return e.k + "(" + children(e).map((a) => show(a)).join(", ") + ")";
   }
 }
+
+function showDefault(e) { return show(e); }
 
 function lines(tree) {
   if (tree.cond !== undefined) {

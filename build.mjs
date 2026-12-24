@@ -7,6 +7,8 @@ import { fileURLToPath } from "url";
 import path from "path";
 import fs from "fs";
 import http from "http";
+import { SAMPLES } from "./web/samples.js";
+import { supportedHtml, techniquesHtml, limitsHtml } from "./web/supported.js";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(root, "dist");
@@ -68,11 +70,16 @@ async function build() {
   // static files
   const html = fs.readFileSync(path.join(root, "web", "index.html"), "utf8");
   if (!html.includes('src="assets/main.js"')) throw new Error("web/index.html no longer loads assets/main.js");
-  fs.writeFileSync(path.join(dist, "index.html"), html.replace('src="assets/main.js"', `src="assets/${entryFile(main)}"`));
+  const fill = { supported: supportedHtml(SAMPLES), techniques: techniquesHtml(), limits: limitsHtml() };
+  const page = html.replace(/<!-- (supported|techniques|limits) -->/g, (_, name) => fill[name]);
+  fs.writeFileSync(path.join(dist, "index.html"), page.replace('src="assets/main.js"', `src="assets/${entryFile(main)}"`));
   for (const f of ["style.css", "favicon.svg"]) {
     const from = path.join(root, "web", f);
     if (fs.existsSync(from)) fs.copyFileSync(from, path.join(dist, f));
   }
+  fs.copyFileSync(path.join(root, "node_modules/@fontsource-variable/hanken-grotesk/files/hanken-grotesk-latin-wght-normal.woff2"), path.join(dist, "hanken-grotesk.woff2"));
+  fs.mkdirSync(path.join(dist, "samples"));
+  for (const id of Object.keys(SAMPLES)) fs.copyFileSync(path.join(root, "web", "samples", `${id}.js`), path.join(dist, "samples", `${id}.js`));
   // Cloudflare Pages SPA-ish niceties
   fs.writeFileSync(path.join(dist, "_headers"), "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n");
 
@@ -82,7 +89,7 @@ async function build() {
 await build();
 
 if (serve) {
-  const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".map": "application/json" };
+  const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".map": "application/json" };
   const port = 8788;
   http
     .createServer((req, res) => {

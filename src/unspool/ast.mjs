@@ -80,7 +80,10 @@ export function isSelfContained(path, extraAllowed = null) {
   const check = (p) => {
     const name = p.node.name;
     const b = p.scope.getBinding(name);
-    if (b) {
+    if (!b && name === "arguments") {
+      // whose arguments? only those of a function in here are known
+      if (!p.findParent((q) => q.isFunction() && !q.isArrowFunctionExpression() && inSubtree(q, root))) (ok = false), p.stop();
+    } else if (b) {
       if (!inside(b) && !extraAllowed?.has(b)) (ok = false), p.stop();
     } else if (!SAFE_GLOBALS.has(name)) (ok = false), p.stop();
   };

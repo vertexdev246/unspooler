@@ -150,6 +150,11 @@ const PRELUDE = String.raw`
     };
   };
 
+  // obfuscator.io's "self defending" check hangs in this pattern once the code
+  // has line breaks, and ignores the result; on one-line code it finds 0
+  var search = Function.prototype.call.bind(String.prototype.search);
+  String.prototype.search = function (p) { return S(p) === "(((.+)+)+)+$" ? 0 : search(this, p); };
+
   // code generation hooks
   var noop = function () {};
   function hookCtor(Real) {
@@ -223,6 +228,23 @@ function withVm(QuickJS, limits, fn) {
       modulePromise = null;
     }
   }
+}
+
+/**
+ * Keep one VM open while `fn(evaluate)` runs; `evaluate(source)` returns the
+ * string a script produces and throws if it fails. `fn` must be synchronous.
+ */
+export function sandboxSession(QuickJS, setup, fn, limits = {}) {
+  return withVm(QuickJS, limits, (evaluate) => {
+    const ask = (source) => {
+      const r = evaluate(source);
+      if (r.error) throw new Error(`${r.error.name}: ${r.error.message}`);
+      return r.value;
+    };
+    ask(`${PRELUDE}(globalThis, false);`);
+    ask(setup);
+    return fn(ask);
+  });
 }
 
 const isLimit = (e) => !!e && (e.message === "interrupted" || e.message === "out of memory" || /stack overflow/.test(e.message));
