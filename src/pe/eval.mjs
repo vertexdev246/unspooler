@@ -430,8 +430,9 @@ export class Evaluator {
         else params[i].rest(e, args);
       }
       const r = body(e);
-      if (!isBlock) return r;
-      return r instanceof Ret ? r.v : undefined;
+      const v = !isBlock ? r : r instanceof Ret ? r.v : undefined;
+      I.settled = node.async ? { v } : null;
+      return v;
     };
     return (env) => {
       const f = function (...args) { return run(env, this, args, f); };
@@ -794,8 +795,12 @@ export class Evaluator {
       }
       case "AwaitExpression": {
         const a = this.expr(node.argument, scope);
+        const calls = node.argument.type === "CallExpression";
         return (env) => {
+          I.settled = null;
           const v = a(env);
+          // the runtime waiting for a part of itself
+          if (calls && I.settled && I.settled.v === v) return v;
           if (!I.lifting) throw new PeError("the runtime waits while it starts");
           return I.hooks.emit("await", { a: I.value(v) });
         };

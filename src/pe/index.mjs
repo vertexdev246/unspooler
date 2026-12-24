@@ -8,7 +8,8 @@ import { createRequire } from "module";
 import { findLoops } from "./find.mjs";
 import { Lifter } from "./lift.mjs";
 import { PeError } from "./eval.mjs";
-import { polish } from "./polish.mjs";
+import { findEntries, entryProgram, rebuild } from "./entries.mjs";
+import { polish, polishFunction } from "./polish.mjs";
 import { StructureError } from "../vm/structure.mjs";
 
 const require = createRequire(import.meta.url);
@@ -28,11 +29,47 @@ function locate(code) {
   if (typeof code !== "string" || !HINTS.every((h) => h.test(code))) return null;
   try {
     const ast = parse(code);
-    const sites = findLoops(ast).filter((s) => s.guard).slice(0, 3);
+    const sites = findLoops(ast).filter((s) => s.guard);
     return sites.length ? { ast, sites } : null;
   } catch {
     return null;
   }
+}
+
+const explain = (err) => (err instanceof PeError || err instanceof StructureError ? err.message : "internal error: " + err.message);
+
+/** files in which each function was compiled separately */
+function byFunction(code, split, sites, { deadline, debug }) {
+  const lifted = new Map();
+  let states = 0, failure = null;
+  const names = [...split.names.values()];
+  for (const entry of split.entries) {
+    const ast = entryProgram(split, entry);
+    // a runtime may have several loops, for plain and for async functions, say
+    for (const site of [...sites].slice(0, 12)) {
+      try {
+        const lifter = new Lifter(ast, site, { deadline, outer: split.names });
+        const fns = lifter.program();
+        lifted.set(entry.fn, polishFunction(fns, names));
+        states += lifter.states;
+        sites.unshift(...sites.splice(sites.indexOf(site), 1));
+        break;
+      } catch (err) {
+        if (!failure || NOT_STARTED.has(failure.message)) failure = err;
+        if (debug) console.error(err.stack?.split("\n").slice(0, 8).join("\n"));
+      }
+    }
+  }
+  if (!lifted.size) return { code, notes: [`VM devirtualization failed: ${explain(failure)}.`], stats: { ok: false } };
+  const whole = lifted.size === split.entries.length;
+  const all = parse(code).program;
+  const program = rebuild(split, lifted) ?? { ...all, body: [...split.runtime, ...all.body.slice(split.runtime.length, all.body.length - split.rest.length), ...split.rest] };
+  const notes = [`Devirtualized VM bytecode: ${states} blocks, ${lifted.size} of ${split.entries.length} function(s).`];
+  if (!whole) notes.push(`Some functions are still bytecode: ${explain(failure)}.`);
+  return {
+    code: babelGenerate(program, { comments: false, jsescOption: { minimal: true } }).code,
+    notes, stats: { ok: true, doubtful: false, functions: lifted.size, partial: !whole },
+  };
 }
 
 /**
@@ -43,8 +80,10 @@ function locate(code) {
 export function devirtualizeStackVm(code, { deadline = Date.now() + 30_000, debug = false } = {}) {
   const hit = locate(code);
   if (!hit) return { code, notes: [], stats: { ok: false } };
+  const split = findEntries(hit.ast);
+  if (split) return byFunction(code, split, hit.sites, { deadline, debug });
   let failure = null, small = null;
-  for (const site of hit.sites) {
+  for (const site of hit.sites.slice(0, 3)) {
     try {
       const lifter = new Lifter(hit.ast, site, { deadline });
       const fns = lifter.program();
@@ -65,6 +104,5 @@ export function devirtualizeStackVm(code, { deadline = Date.now() + 30_000, debu
   }
   if (small) return small;
   if (NOT_STARTED.has(failure.message)) return { code, notes: [], stats: { ok: false } };
-  const known = failure instanceof PeError || failure instanceof StructureError;
-  return { code, notes: [`VM devirtualization failed: ${known ? failure.message : "internal error: " + failure.message}.`], stats: { ok: false } };
+  return { code, notes: [`VM devirtualization failed: ${explain(failure)}.`], stats: { ok: false } };
 }

@@ -45,16 +45,20 @@ function globals(fns) {
  */
 function emptyGlobals(fns) {
   const defs = new Map(), values = new Map();
-  sets(fns, (s) => { defs.set(s.dst, defs.has(s.dst) ? null : s.val); });
+  sets(fns, (s) => { if (!defs.has(s.dst)) defs.set(s.dst, []); defs.get(s.dst).push(s.val); });
   for (const fn of fns) for (const b of fn.cfg.blocks.values()) for (const s of b.stmts) if (s.t === "setGlobal") {
     if (!values.has(s.name)) values.set(s.name, []);
     values.get(s.name).push(s.val);
   }
-  const empty = (name, e, depth = 0) => {
+  // copies may go round in a circle: a variable already looked at adds nothing
+  const empty = (name, e, seen = new Set()) => {
     if (e === undefined) return true;
-    if (!(e instanceof Sym) || depth > 10) return false;
+    if (!(e instanceof Sym)) return false;
     if (e.k === "glob") return e.name === name;
-    return e.k === "var" && !e.v.captured && defs.get(e.v) !== null && defs.has(e.v) && !e.v.entryReached && empty(name, defs.get(e.v), depth + 1);
+    if (e.k !== "var" || e.v.captured || e.v.param >= 0 || e.v.isArguments || !defs.has(e.v)) return false;
+    if (seen.has(e.v)) return true;
+    seen.add(e.v);
+    return defs.get(e.v).every((d) => empty(name, d, seen));
   };
   const names = new Set([...values].filter(([n, list]) => !(n in globalThis) && list.every((e) => empty(n, e))).map(([n]) => n));
   if (!names.size) return false;
@@ -136,7 +140,7 @@ function markStable(fns) {
   for (const fn of fns) for (const p of fn.params) defs.set(p, (defs.get(p) ?? 0) + 1);
   const seen = new Set();
   let changed = false;
-  const mark = (v) => { if (!v.stable && v.captured && defs.get(v) === 1) { v.stable = true; changed = true; } };
+  const mark = (v) => { if (!v.stable && !v.external && v.captured && defs.get(v) === 1) { v.stable = true; changed = true; } };
   for (const fn of fns) {
     for (const p of fn.params) mark(p);
     const b = prefix(fn);
@@ -224,7 +228,24 @@ function sinkTails(fns) {
   return changed;
 }
 
-export function polish(fns) {
+/** a handler that is also reached by a jump, as after a `throw` in its own `try`, gets an entrance of its own */
+function separateHandlers(fns) {
+  for (const fn of fns) {
+    const { blocks } = fn.cfg;
+    let next = Math.max(...blocks.keys()) + 1;
+    const preds = opt.predecessors(fn.cfg);
+    for (const b of [...blocks.values()]) {
+      const { handler } = b.term;
+      if (b.term.t !== "try" || preds.get(handler).length < 2) continue;
+      const entrance = { id: next++, stmts: [], term: { t: "goto", to: handler }, stack: blocks.get(handler).stack };
+      blocks.set(entrance.id, entrance);
+      b.term.handler = entrance.id;
+    }
+  }
+}
+
+/** @returns {{params: object[], body: object[]}} of the first function */
+export function polishFunction(fns, reserved = []) {
   for (let round = 0; round < 20; round++) {
     markStable(fns);
     optimise(fns);
@@ -237,10 +258,16 @@ export function polish(fns) {
     changed = markStable(fns) || changed;
     if (!changed) break;
   }
-  const names = new Set(["undefined", "arguments", "Object", "NaN", "Infinity"]);
+  separateHandlers(fns);
+  const names = new Set(["undefined", "arguments", "Object", "NaN", "Infinity", ...reserved]);
   each(fns, (e) => { walk(e, (n) => { if (n.k === "glob") names.add(n.name); }); return e; });
   for (const fn of fns) for (const b of fn.cfg.blocks.values()) for (const s of b.stmts) if (s.t === "setGlobal") names.add(s.name);
-  const body = restyle(tidy(new CodeGen(names).body(fns[0]).body));
+  const { params, body } = new CodeGen(names).body(fns[0]);
+  return { params, body: restyle(tidy(body)) };
+}
+
+export function polish(fns) {
+  const { body } = polishFunction(fns);
   const returns = body.some(hasReturn);
   return returns ? [t.expressionStatement(t.callExpression(t.functionExpression(null, [], t.blockStatement(body)), []))] : body;
 }

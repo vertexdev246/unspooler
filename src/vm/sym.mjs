@@ -21,8 +21,9 @@ export const reg = (i) => new Sym("reg", { i });
 export function same(a, b) {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || !a || !b) return false;
-  if (a instanceof Sym !== b instanceof Sym) return false;
   if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((x, i) => same(x, b[i]));
+  // variables and functions are themselves, however much they look alike
+  if (!(a instanceof Sym) || !(b instanceof Sym)) return false;
   const ka = Object.keys(a);
   if (ka.length !== Object.keys(b).length) return false;
   return ka.every((k) => same(a[k], b[k]));

@@ -1,5 +1,6 @@
 /** Statement-level rewrites towards how people write; none changes what runs. */
 import * as t from "@babel/types";
+import { foldExits, restoreForOf } from "./forof.mjs";
 
 const isId = (n, name) => n?.type === "Identifier" && (name === undefined || n.name === name);
 const children = (n) => (t.VISITOR_KEYS[n.type] ?? []).flatMap((k) => (Array.isArray(n[k]) ? n[k] : [n[k]])).filter(Boolean);
@@ -24,6 +25,8 @@ function negate(e) {
 
 export function restyle(body) {
   const root = t.program(body);
+  foldExits(root);
+  restoreForOf(root);
   // `x = +x + 1` -> `x++`
   walk(root, (n) => {
     for (const k of ["expression", "update"]) {

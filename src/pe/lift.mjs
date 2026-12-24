@@ -11,6 +11,7 @@
  *   - scope objects, which become variables of the program,
  *   - fields the next iteration overwrites before it reads them.
  */
+import { MARK } from "./entries.mjs";
 import { Sym, sym, walk, mapChildren, same } from "../vm/sym.mjs";
 import * as opt from "../vm/opt.mjs";
 import { Evaluator, Env, Halt, Fork, GuestThrow, PeError, Report, Ret, isPlain } from "./eval.mjs";
@@ -24,9 +25,14 @@ const FIELDS = ["obj", "key", "val", "fn"];
 class Restart { }
 
 export class Lifter {
-  /** @param site what find.mjs found: {loop, path, guard} */
-  constructor(ast, site, { deadline, maxSteps } = {}) {
+  /**
+   * @param site what find.mjs found: {loop, path, guard}
+   * @param outer for a single function (see entries.mjs): the variables around
+   * it, by the name the runtime knows them under
+   */
+  constructor(ast, site, { deadline, maxSteps, outer = null } = {}) {
     this.site = site;
+    this.outer = outer;
     const I = (this.I = new Evaluator({ deadline, maxSteps }));
     I.haltLoop = site.loop;
     I.guard = site.guard;
@@ -85,6 +91,7 @@ export class Lifter {
   // -------------------------------------------------------------------- lift
   program() {
     const root = this.boot();
+    if (this.outer) this.marks(root);
     this.found = [];
     this.slots = new Map(); // variables of the runtime that change while it runs
     this.touched = new Map(); // arrays made while booting that change later -> what they held
@@ -114,6 +121,7 @@ export class Lifter {
     this.sites = new Map();
     this.cells = new WeakMap();
     this.cellCount = 0;
+    this.cellOf = new Map(); // by number, as a state's key names them
     this.states = 0;
     this.registers = new Map();
     this.listing = new Map();
@@ -121,13 +129,44 @@ export class Lifter {
     this.put(this.touched);
     this.put(this.caches);
     this.resetSlots();
+    if (this.outer) this.surround();
     const main = { id: 0, info: { name: "", arrow: false, async: false }, root: true, heap: new Map([...this.rootHeap, ...this.touched]), call: root.call, thisv: root.thisv, args: root.args };
+    if (this.outer) {
+      main.callable = true;
+      main.thisv = this.given.self(sym("this", { of: main }), main.thisv);
+      main.args = main.args.map((a) => this.given.self(sym("this", { of: main }), this.given.args(sym("args", { of: main }), a)));
+    }
     this.functions.push(main);
     this.current = main;
-    this.markCells([root.thisv, ...root.args]);
+    this.markCells([main.thisv, ...main.args]);
     for (let i = 0; i < this.functions.length; i++) this.lift(this.functions[i]);
     this.link();
     return this.functions;
+  }
+
+  /** find what the caller of the runtime supplied among the loop's arguments */
+  marks(root) {
+    const all = [root.thisv, ...root.args];
+    const args = all.find((v) => Array.isArray(v) && v[0] === MARK.args);
+    const self = all.find((v) => isPlain(v) && !Array.isArray(v) && v[MARK.self] === 1);
+    this.scope = all.find((v) => isPlain(v) && !Array.isArray(v) && v[MARK.scope] === 1);
+    if (!args) throw new PeError("the runtime repacks its arguments");
+    const swap = (mark) => (by, v) => (mark && v === mark ? by : v);
+    this.given = { args: swap(args), self: swap(self) };
+  }
+
+  /** the variables around the function, which it shares with code that is not lifted */
+  surround() {
+    if (!this.scope) return;
+    const elsewhere = { id: -1 };
+    const vars = new Map();
+    for (const [key, name] of this.outer) {
+      const v = new opt.Var(elsewhere);
+      v.captured = v.keep = v.external = true;
+      v.name = name;
+      vars.set(key, v);
+    }
+    this.cells.set(this.scope, { id: ++this.cellCount, vars, fn: elsewhere, parent: null, entry: true });
   }
 
   /** scope objects that existed before the loop was entered */
@@ -291,6 +330,7 @@ export class Lifter {
       made = o;
       this.sites.set(site, o);
       this.cells.set(o, { id: ++this.cellCount, vars: new Map(), fn: this.current, parent, entry: this.phase === "entry" || this.phase === "root" });
+      this.cellOf.set(this.cellCount, o);
     }
     // what it holds from the start
     for (const k of Object.keys(initial)) {
@@ -529,6 +569,28 @@ export class Lifter {
     return state;
   }
 
+  /**
+   * Leaving a block early can leave its scope behind, one more on every round
+   * of the loop. An instruction belongs to one depth: reached with a scope
+   * below the one it had, what lies in between is out of reach by name.
+   */
+  leaked(state, byKey, nested) {
+    if (byKey.has(state.key)) return state;
+    const ids = (key) => key.match(CELL) ?? [];
+    const mine = ids(state.key);
+    for (const known of nested.get(state.key.replace(CELL, "c")) ?? []) {
+      const theirs = ids(known.key);
+      if (theirs.every((c, i) => c === mine[i] || this.within(mine[i], c))) return { ...known, moves: state.moves };
+    }
+    return state;
+  }
+
+  within(inner, outer) {
+    const wanted = this.cellOf.get(Number(outer.slice(1)));
+    for (let c = this.cellOf.get(Number(inner.slice(1))); c && this.cells.has(c); c = this.cells.get(c).parent) if (c === wanted) return true;
+    return false;
+  }
+
   probe(state) {
     const { phase, nextTemp } = this;
     this.phase = "probe";
@@ -648,7 +710,7 @@ export class Lifter {
 
   finish(out) {
     const v = out.val;
-    if (this.current.root && out.t === "ret") return undefined;
+    if (this.current.root && !this.current.callable && out.t === "ret") return undefined;
     // the interpreter answers with a record that its caller unpacks
     if (out.t === "ret" && isPlain(v) && !Array.isArray(v) && this.isStatic(v) && !this.I.host.nameOf(v)) return this.unpack(v);
     return this.I.value(v);
@@ -701,8 +763,8 @@ export class Lifter {
     this.current = fn;
     this.nextTemp = TEMP;
     const blocks = new Map(), byKey = new Map(), byShape = new Map(), work = [];
-    const loose = new Map();
-    const place = (state) => this.unify(this.align(state, byKey, byShape), byKey, loose);
+    const loose = new Map(), nested = new Map();
+    const place = (state) => this.leaked(this.unify(this.align(state, byKey, byShape), byKey, loose), byKey, nested);
     let nextId = 0;
     const cfg = (fn.cfg = { blocks, entry: 0 });
     const add = (stack) => {
@@ -719,6 +781,8 @@ export class Lifter {
         byKey.set(state.key, s);
         const rough = roughly(state.key);
         loose.set(rough, [...(loose.get(rough) ?? []), state]);
+        const flat = state.key.replace(CELL, "c");
+        nested.set(flat, [...(nested.get(flat) ?? []), state]);
         if (!byShape.has(state.shape)) byShape.set(state.shape, state);
         s.stack = this.handlers(state, target, add, emitTree, place);
         s.id = add(s.stack).id;
@@ -953,6 +1017,9 @@ function dropDeadRegisters({ blocks }) {
   }
   for (const id of ids) flow(blocks.get(id), true);
 }
+
+/** the scopes a state's key mentions */
+const CELL = /\bc\d+\b/g;
 
 /** a state's key without the large numbers in it */
 const roughly = (key) => key.replace(/-?\d{4,}/g, "N");
