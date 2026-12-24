@@ -3,7 +3,8 @@ import { EditorState, Compartment } from "@codemirror/state";
 import { keymap, placeholder as cmPlaceholder } from "@codemirror/view";
 import { javascript } from "@codemirror/lang-javascript";
 import { oneDark } from "@codemirror/theme-one-dark";
-import { SAMPLES } from "./samples.js";
+import { SAMPLES, sampleLabel } from "./samples.js";
+import { GROUPS } from "./supported.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -51,10 +52,12 @@ function makeEditor(parent, { readOnly, doc, placeholder, onDocChange }) {
   return view;
 }
 
+if (/Mac|iPhone|iPad/.test(navigator.platform)) $("run").querySelector("kbd").textContent = "⌘ ⏎";
+
 const input = makeEditor($("input"), {
   readOnly: false,
   doc: "",
-  placeholder: "Paste obfuscated JavaScript here, open a file, or pick an Example — then click Deobfuscate (or ⌘/Ctrl+Enter).",
+  placeholder: "Paste obfuscated JavaScript here, open a file or try an example.",
 });
 const output = makeEditor($("output"), { readOnly: true, placeholder: "Readable output appears here." });
 
@@ -111,6 +114,7 @@ function onMessage(e) {
   } else if (msg.type === "done") {
     setRunning(false);
     hideStatus();
+    if (window.matchMedia("(max-width: 760px)").matches) $("result").scrollIntoView();
     steps = msg.steps;
     finalCode = msg.code;
     selectedStep = -1;
@@ -120,7 +124,7 @@ function onMessage(e) {
       renderFiles(files);
     }
     setOutput(msg.code);
-    renderDetection(msg.detection);
+    renderDetection(msg.detection, msg.steps.length);
     renderStats(msg);
     renderSteps();
     renderText("trace", formatTrace(msg.trace));
@@ -294,10 +298,11 @@ function formatTrace(trace) {
 for (const b of document.querySelectorAll("#drawer .tab")) b.addEventListener("click", () => showDrawer(b.dataset.tab));
 
 /* ---------------- detection + stats ---------------- */
-function renderDetection(det) {
+function renderDetection(det, undone) {
   const badge = $("detect");
   const best = det && det.best;
-  if (best && best.name) {
+  // a weak guess at the tool's name helps nobody
+  if (best && best.name && best.confidence !== "low") {
     const ed = best.edition ? ` ${best.edition}` : "";
     if (best.supported === false) {
       // recognized, but no reversal pass for it yet — don't imply success
@@ -305,15 +310,18 @@ function renderDetection(det) {
       badge.className = "badge badge-warn";
       badge.title = "Recognized but not yet reversed — output is left as-is.\n" + (best.signals || []).join(", ");
     } else {
-      const conf = best.confidence ? ` · ${best.confidence}` : "";
-      badge.textContent = `${best.name}${ed}${conf}`;
+      badge.textContent = `${best.name}${ed}`;
       badge.className = "badge badge-ok";
       badge.title = (best.transforms || []).join(", ") || (best.signals || []).join(", ");
     }
+  } else if (undone) {
+    badge.textContent = "undone without a known pattern";
+    badge.className = "badge badge-ok";
+    badge.title = "The code does not carry a known tool's marks. It was undone by working out what it does.";
   } else {
-    badge.textContent = "unrecognized";
-    badge.className = "badge badge-warn";
-    badge.title = "No known obfuscator fingerprint — generic cleanup applied.";
+    badge.textContent = "nothing to undo found";
+    badge.className = "badge badge-muted";
+    badge.title = "";
   }
 }
 
@@ -409,17 +417,57 @@ $("clear").addEventListener("click", () => {
 });
 
 const examples = $("examples");
-for (const [id, s] of Object.entries(SAMPLES)) {
-  const opt = document.createElement("option");
-  opt.value = id; opt.textContent = s.label;
-  examples.appendChild(opt);
+for (const g of GROUPS) {
+  const ids = g.tools.flatMap((x) => x.samples ?? []);
+  if (!ids.length) continue;
+  const group = document.createElement("optgroup");
+  group.label = g.title;
+  for (const id of ids) group.append(new Option(sampleLabel(SAMPLES[id]), id));
+  examples.append(group);
+}
+let sampleRequest = 0;
+async function openSample(id) {
+  if (!SAMPLES[id]) return;
+  const mine = ++sampleRequest;
+  $("clear").click();
+  setStatus('<span class="spinner"></span>Loading the example…');
+  try {
+    const r = await fetch(`samples/${id}.js`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const code = await r.text();
+    if (mine !== sampleRequest) return;
+    loadSource(code);
+    run();
+  } catch (e) {
+    if (mine === sampleRequest) showError(`Could not load the example (${e.message}).`);
+  }
 }
 examples.addEventListener("change", () => {
-  const s = SAMPLES[examples.value];
-  if (!s) return;
-  input.dispatch({ changes: { from: 0, to: input.state.doc.length, insert: s.code } });
+  const id = examples.value;
   examples.value = "";
-  run();
+  openSample(id);
+});
+
+/* ---------------- list of supported tools ---------------- */
+$("supported").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-sample]");
+  if (!b) return;
+  $("work").scrollIntoView();
+  openSample(b.dataset.sample);
+});
+$("find").addEventListener("input", () => {
+  const words = $("find").value.toLowerCase().split(/\s+/).filter(Boolean);
+  let shown = 0;
+  for (const g of document.querySelectorAll(".group")) {
+    let here = 0;
+    for (const li of g.querySelectorAll("li[data-name]")) {
+      li.hidden = !words.every((w) => li.dataset.name.includes(w));
+      if (!li.hidden) here++;
+    }
+    g.hidden = !here;
+    shown += here;
+  }
+  $("none").hidden = shown > 0;
 });
 
 $("file").addEventListener("change", async (e) => {
@@ -453,7 +501,7 @@ $("paste").addEventListener("click", async () => {
     const text = await navigator.clipboard.readText();
     input.dispatch({ changes: { from: 0, to: input.state.doc.length, insert: text } });
   } catch {
-    showError("Clipboard access was blocked — paste with ⌘V / Ctrl+V instead.");
+    showError("The browser blocked clipboard access. Paste with Ctrl+V or ⌘V instead.");
   }
 });
 

@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { unspool } from "../src/unspool/engine.mjs";
 import { deobfuscate } from "../src/deobf.mjs";
 import { loadSandbox, runSandbox } from "../src/unspool/sandbox.mjs";
-import { SAMPLES } from "../web/samples.js";
+import { siteSamples } from "./samples/load.mjs";
 
 const require = createRequire(import.meta.url);
 const JavaScriptObfuscator = require("javascript-obfuscator");
@@ -101,7 +101,8 @@ for (const preset of ["low", "medium", "high"]) {
   await check(`js-confuser ${preset}`, r.code ?? r, { expect: expected });
 }
 /* ---- the bundled examples come out as they did before the engine ---- */
-for (const [name, sample] of Object.entries(SAMPLES)) {
+for (const name of ["js-confuser-low", "javascript-obfuscator", "jsfuck", "packer", "jjencode"]) {
+  const sample = siteSamples[name];
   const r = await unspool(sample.code);
   assert.equal(r.code, deobfuscate(sample.code, { rename: true }).code, `example ${name}`);
   count++;

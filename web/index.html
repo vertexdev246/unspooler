@@ -3,105 +3,131 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Unspooler — JavaScript deobfuscator</title>
-  <meta name="description" content="Unspooler unwinds obfuscated JavaScript — JS-Confuser, javascript-obfuscator, JSDefender, packer, jsfuck, jjencode and more. Runs entirely in your browser; nothing is uploaded." />
+  <title>Unspooler: JavaScript deobfuscator</title>
+  <meta name="description" content="Paste obfuscated JavaScript and get readable code back. Undoes JS-Confuser, obfuscator.io, AfterPack, Ruam, estrogen, ToilDefender, JSFuck and more, in your browser. Nothing is uploaded." />
   <link rel="icon" href="favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" width="22" height="22">
-        <path d="M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3Z" fill="none" stroke="currentColor" stroke-width="1.6"/>
-        <path d="M4 7v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7" fill="none" stroke="currentColor" stroke-width="1.6"/>
-        <path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3" fill="none" stroke="currentColor" stroke-width="1.6" opacity=".55"/>
-      </svg>
-      <span class="brand-name">unspooler</span>
-      <span class="brand-tag">JavaScript deobfuscator</span>
-    </div>
-    <div class="topbar-actions">
-      <button id="theme" class="icon-btn" title="Toggle theme" aria-label="Toggle theme">
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 18a6 6 0 1 1 0-12 6 6 0 0 1 0 12Zm0-2a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM11 1h2v3h-2V1Zm0 19h2v3h-2v-3ZM3.5 4.9 4.9 3.5 7 5.6 5.6 7 3.5 4.9Zm13.4 13.5 1.4-1.4 2.1 2.1-1.4 1.4-2.1-2.1ZM20 11h3v2h-3v-2ZM1 11h3v2H1v-2Zm18.1-6.1 1.4 1.4L18.4 8.5 17 7.1l2.1-2.2ZM5.6 17 7 18.4 4.9 20.5 3.5 19.1 5.6 17Z"/></svg>
-      </button>
-      <a class="ghlink" id="ghlink" href="https://github.com/vertexdev246/unspooler" target="_blank" rel="noopener">
-        <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-        <span>GitHub</span>
+  <div class="hero">
+    <header class="topbar wrap">
+      <a class="brand" href="#top" id="top">
+        <svg viewBox="0 0 24 24" aria-hidden="true" width="26" height="26">
+          <path d="M4 3h16v3.4H4zM4 17.6h16V21H4z" fill="currentColor"/>
+          <path d="M6.5 8.2h11M6.5 10.7h11M6.5 13.2h11M6.5 15.7h11" stroke="var(--thread)" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <span>Unspooler</span>
       </a>
-    </div>
-  </header>
-
-  <section class="toolbar">
-    <div class="toolbar-left">
-      <button id="run" class="btn btn-primary">
-        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
-        <span>Deobfuscate</span>
-        <kbd>⌘⏎</kbd>
-      </button>
-      <div class="select-wrap">
-        <select id="examples" title="Load an obfuscated example">
-          <option value="">Examples…</option>
-        </select>
+      <nav class="topnav">
+        <a href="#supported">What it supports</a>
+        <a class="gh" href="https://github.com/vertexdev246/unspooler" target="_blank" rel="noopener">GitHub</a>
+        <button id="theme" class="icon-btn" title="Switch between light and dark" aria-label="Switch between light and dark">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 0 18V3Z"/><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+        </button>
+      </nav>
+    </header>
+    <div class="intro wrap">
+      <div>
+        <h1>Paste tangled JavaScript, get readable code back</h1>
+        <p>Unspooler works out what obfuscated code does by following how it runs. It all happens in your browser, and nothing is uploaded.</p>
       </div>
-      <label class="check"><input type="checkbox" id="rename" checked /> <span>Rename identifiers</span></label>
-      <button id="clear" class="btn btn-ghost">Clear</button>
+      <svg class="thread" viewBox="0 0 560 170" aria-hidden="true" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path class="t" d="M10 92C30 20 92 24 96 84s-66 66-62 12S104 22 138 58s-8 98-54 82-50-78-4-104 104 4 98 58-62 62-86 26 6-84 50-84 72 40 56 78-58 34-52 0 40-36 72-30"/>
+        <g class="reel">
+          <path d="M226 26h74v17h-74zM226 127h74v17h-74z"/>
+          <path class="core" d="M235 43h56v84h-56z"/>
+        </g>
+        <path class="t" d="M233 52h60M233 63h60M233 74h60M233 85h60M233 96h60M233 107h60M233 118h60"/>
+        <path class="t" d="M293 52c24 0 20-20 44-20h118M337 58h84M357 84h170M357 110h122M337 136h52"/>
+        <path class="t2" d="M439 58h72M497 110h34"/>
+      </svg>
     </div>
-    <div class="toolbar-right">
-      <span id="detect" class="badge badge-muted">no input</span>
-      <span id="stats" class="stats"></span>
-    </div>
-  </section>
+  </div>
 
-  <main class="panes">
-    <div class="pane">
-      <div class="pane-head">
-        <span class="pane-title">Obfuscated input</span>
-        <div class="pane-actions">
-          <label class="linklike" for="file">Open file</label>
-          <input type="file" id="file" accept=".js,.mjs,.cjs,.txt,.html,.jsc,.asar,text/javascript" hidden />
-          <button class="linklike" id="paste">Paste</button>
-          <button class="linklike" id="vm-add" title="js-virtualizer only: the VM file generated with this script, needed to read its bytecode">Add VM file</button>
-          <input type="file" id="vm-file" accept=".js,.cjs,.mjs,.txt,text/javascript" aria-label="js-virtualizer VM file" hidden />
+  <main>
+    <section class="work wrap" id="work" aria-label="Workspace">
+      <div class="card">
+        <div class="toolbar">
+          <button id="run" class="btn btn-primary"><span>Deobfuscate</span><kbd>Ctrl ⏎</kbd></button>
+          <select id="examples" aria-label="Load an example"><option value="">Try an example</option></select>
+          <label class="check"><input type="checkbox" id="rename" checked /> <span>Readable names</span></label>
+          <button id="clear" class="btn">Clear</button>
+          <div class="results">
+            <span id="detect" class="badge badge-muted">no input</span>
+            <span id="stats" class="stats"></span>
+          </div>
+        </div>
+        <div class="panes">
+          <div class="pane">
+            <div class="pane-head">
+              <h2>Obfuscated</h2>
+              <div class="pane-actions">
+                <label class="linklike" for="file" tabindex="0">Open file</label>
+                <input type="file" id="file" accept=".js,.mjs,.cjs,.txt,.html,.jsc,.asar,text/javascript" hidden />
+                <button class="linklike" id="paste">Paste</button>
+                <button class="linklike" id="vm-add" title="js-virtualizer only: the VM file generated with this script, needed to read its bytecode">Add VM file</button>
+                <input type="file" id="vm-file" accept=".js,.cjs,.mjs,.txt,text/javascript" aria-label="js-virtualizer VM file" hidden />
+              </div>
+            </div>
+            <div id="vm-bar" class="vm-bar" hidden>
+              <span class="vm-label">VM file</span>
+              <span id="vm-name" class="vm-name"></span>
+              <button class="linklike" id="vm-remove">Remove</button>
+            </div>
+            <div id="input" class="editor"></div>
+          </div>
+          <div class="pane" id="result">
+            <div class="pane-head">
+              <h2>Readable</h2>
+              <div class="pane-actions">
+                <button class="linklike" id="copy">Copy</button>
+                <button class="linklike" id="download">Download</button>
+              </div>
+            </div>
+            <div id="output" class="editor"></div>
+            <div id="status" class="status" role="status" hidden></div>
+          </div>
+        </div>
+        <div id="drawer" class="drawer" hidden>
+          <div class="tabs">
+            <button type="button" class="tab" data-tab="steps">Steps</button>
+            <button type="button" class="tab" data-tab="files">Files</button>
+            <button type="button" class="tab" data-tab="trace">Behaviour trace</button>
+            <button type="button" class="tab" data-tab="disassembly">Disassembly</button>
+          </div>
+          <ol id="steps" class="drawer-body items"></ol>
+          <ul id="files" class="drawer-body items" hidden></ul>
+          <pre id="trace" class="drawer-body" hidden></pre>
+          <pre id="disassembly" class="drawer-body" hidden></pre>
         </div>
       </div>
-      <div id="vm-bar" class="vm-bar" hidden>
-        <span class="vm-label">VM file</span>
-        <span id="vm-name" class="vm-name"></span>
-        <button class="linklike" id="vm-remove">Remove</button>
+    </section>
+
+    <section class="supported wrap" id="supported">
+      <div class="section-head">
+        <h2>What it supports</h2>
+        <input id="find" type="search" placeholder="Find an obfuscator" aria-label="Find an obfuscator" autocomplete="off" />
       </div>
-      <div id="input" class="editor"></div>
-    </div>
-    <div class="pane">
-      <div class="pane-head">
-        <span class="pane-title">Readable output</span>
-        <div class="pane-actions">
-          <button class="linklike" id="copy">Copy</button>
-          <button class="linklike" id="download">Download</button>
-        </div>
+      <!-- supported -->
+      <p id="none" class="none" hidden>No tool by that name is on the list. Unspooler still tries on code from tools it does not know, so paste it in and see.</p>
+    </section>
+
+    <section class="how">
+      <div class="wrap">
+        <h2>How it solves code it has never seen</h2>
+        <!-- techniques -->
       </div>
-      <div id="output" class="editor"></div>
-      <div id="status" class="status" hidden></div>
-    </div>
+    </section>
+
+    <section class="limits wrap">
+      <h2>What it cannot do</h2>
+      <!-- limits -->
+    </section>
   </main>
 
-  <section id="drawer" class="drawer" hidden>
-    <div class="pane-head">
-      <div class="tabs">
-        <button type="button" class="tab" data-tab="steps">Steps</button>
-        <button type="button" class="tab" data-tab="files">Files</button>
-        <button type="button" class="tab" data-tab="trace">Behaviour trace</button>
-        <button type="button" class="tab" data-tab="disassembly">Disassembly</button>
-      </div>
-    </div>
-    <ol id="steps" class="drawer-body items"></ol>
-    <ul id="files" class="drawer-body items" hidden></ul>
-    <pre id="trace" class="drawer-body" hidden></pre>
-    <pre id="disassembly" class="drawer-body" hidden></pre>
-  </section>
-
-  <footer class="footer">
-    <span>Runs entirely in your browser — your code is never uploaded.</span>
-    <span class="dot">·</span>
-    <span>Any execution of the input happens in an isolated sandbox.</span>
+  <footer class="wrap">
+    <span>Your code never leaves this page. Anything that has to be run is run in an isolated sandbox.</span>
+    <a href="https://github.com/vertexdev246/unspooler" target="_blank" rel="noopener">Source on GitHub</a>
   </footer>
 
   <script type="module" src="assets/main.js"></script>

@@ -42,6 +42,7 @@ export function foldConstants(ast, { QuickJS, evidence }) {
   const found = [];
   root.traverse({
     Expression(p) {
+      if (p.isNewExpression()) return; // an object, only useful inside a larger constant
       if (found.length >= 20000 || !mayBeConstant(p.node) || !worthFolding(p.node, evidence)) return;
       // not where the value's identity or `this` matters
       if ((p.key === "callee" && (p.parentPath.isCallExpression() || p.parentPath.isNewExpression())) || (p.key === "left" && p.parentPath.isAssignmentExpression())) return;
@@ -163,8 +164,8 @@ export function inlineProxies(ast, { isMachineName, evidence }) {
     const init = p.isFunctionDeclaration() ? p.node : p.node.init;
     const refs = b.referencePaths.filter((r) => !r.removed);
     if (!init || !refs.length) continue;
-    // `var` is undefined above its declaration
-    const after = (r) => p.isFunctionDeclaration() || r.node.start === undefined || p.node.end === undefined || r.node.start >= p.node.end;
+    // `var` is undefined above its declaration; `const` cannot be read there at all
+    const after = (r) => p.isFunctionDeclaration() || (b.kind === "const" && r.scope.getFunctionParent() !== p.scope.getFunctionParent()) || r.node.start === undefined || p.node.end === undefined || r.node.start >= p.node.end;
     if (!refs.every(after)) continue;
 
     if (isLiteralNode(init)) {
@@ -478,6 +479,21 @@ export function normalizeLiterals(ast, { evidence }) {
   if (!evidence) return null;
   let escapesCleared = 0;
   let members = 0;
+  let patterns = 0;
+  programPath(ast).traverse({
+    NewExpression(p) {
+      const { callee, arguments: args } = p.node;
+      if (!t.isIdentifier(callee, { name: "RegExp" }) || p.scope.getBinding("RegExp") || !args.length || args.length > 2 || !args.every((a) => t.isStringLiteral(a)) || !args[0].value) return;
+      let made;
+      try {
+        made = new RegExp(args[0].value, args[1]?.value ?? "");
+      } catch {
+        return; // the program is meant to fail here
+      }
+      p.replaceWith(t.regExpLiteral(made.source, made.flags));
+      patterns++;
+    },
+  });
   t.traverseFast(ast.program, (n) => {
     if ((n.type === "StringLiteral" || n.type === "NumericLiteral") && n.extra?.raw) {
       if (n.type === "StringLiteral" ? /\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{)/.test(n.extra.raw) : /^0[xXbBoO]/.test(n.extra.raw)) {
@@ -490,5 +506,5 @@ export function normalizeLiterals(ast, { evidence }) {
       members++;
     }
   });
-  return escapesCleared || members ? { title: "Decode escapes and property names", why: `${escapesCleared} hex / unicode escaped literal(s), ${members} bracket property access(es)` } : null;
+  return escapesCleared || members || patterns ? { title: "Decode escapes and property names", why: `${escapesCleared} hex / unicode escaped literal(s), ${members} bracket property access(es), ${patterns} regular expression(s) built from text` } : null;
 }

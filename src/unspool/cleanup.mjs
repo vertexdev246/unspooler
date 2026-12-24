@@ -107,10 +107,20 @@ const ARRAY_METHODS = new Set(["push", "pop", "shift", "unshift", "reverse", "so
 function effects(path, out, { returns = false } = {}) {
   let ok = true;
   const no = (p) => { ok = false; p.stop(); };
+  // `try { … throw new Error("…"); } catch {}` is over when it throws
+  const swallowed = (p) => {
+    const at = p.find((q) => q === path || (q.parentPath?.isTryStatement() && q.key === "block"));
+    return at.key === "block" && at.parentPath?.isTryStatement() && !!at.parent.handler && !at.parent.handler.body.body.length && !!at.find((q) => q === path);
+  };
   path.traverse({
     Function(p) { p.skip(); },
     ReturnStatement(p) { if (!returns) no(p); },
-    "ThrowStatement|AwaitExpression|YieldExpression|Class|TaggedTemplateExpression|ImportExpression|ForXStatement|DebuggerStatement|WithStatement|SpreadElement|NewExpression|OptionalCallExpression|LabeledStatement": no,
+    ThrowStatement(p) {
+      const e = p.node.argument;
+      if (!swallowed(p) || !(isLiteralNode(e) || (e.type === "NewExpression" && e.callee.name === "Error" && e.arguments.every(isLiteralNode)))) return no(p);
+      p.skip();
+    },
+    "AwaitExpression|YieldExpression|Class|TaggedTemplateExpression|ImportExpression|ForXStatement|DebuggerStatement|WithStatement|SpreadElement|NewExpression|OptionalCallExpression|LabeledStatement": no,
     "BreakStatement|ContinueStatement"(p) {
       const within = p.findParent((q) => q === path || q.isLoop() || (p.isBreakStatement() && q.isSwitchStatement()));
       if (p.node.label || !(within.isLoop() || within.isSwitchStatement())) no(p);

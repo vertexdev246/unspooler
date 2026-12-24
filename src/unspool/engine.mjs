@@ -320,7 +320,7 @@ export async function unspool(input, options = {}) {
       ["identity-calls", /\(\s*[\w$\u0080-\uffff]+\s*\(\s*[[{]/, removeIdentityCalls],
       ["unused-code", /./, removeUnusedCalculations],
       ["anti-debug", /debugger/, removeAntiDebug],
-      ["literals", /\\[xu]|\[\s*["']|0[xXbBoO][0-9a-fA-F]/, normalizeLiterals],
+      ["literals", /\\[xu]|\bnew RegExp\b|\[\s*["']|0[xXbBoO][0-9a-fA-F]/, normalizeLiterals],
       ["declarations", /\b(var|let)\s+[\w$]+\s*[,;]/, joinDeclarations],
       ["tidy", /./, tidyLeftovers],
     ];
