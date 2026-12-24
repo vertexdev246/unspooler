@@ -17,6 +17,6 @@ export function decompileJsc(bytes) {
   const info = new decompiler.FnDec(prog, target, [], { moduleWrapper: true }).run();
   post.process(info, {});
   post.rename(info);
-  const code = (info.strict ? '"use strict";\n' : "") + info.body.map((s) => ast.stmt(s, "")).filter((x) => x !== null).join("\n") + "\n";
+  const code = info.body.map((s) => ast.stmt(s, "")).filter((x) => x !== null).join("\n") + "\n";
   return { code, v8: prog.detectVersion() };
 }

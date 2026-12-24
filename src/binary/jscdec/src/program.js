@@ -6,23 +6,16 @@ const KINDS = ['Normal', 'Module', 'ModuleTLA', 'BaseCtor', 'DefaultBaseCtor', '
   'Arrow', 'AsyncArrow', 'Async', 'AsyncMethod', 'StaticAsyncMethod', 'AsyncGenMethod', 'StaticAsyncGenMethod', 'AsyncGen', 'Gen', 'GenMethod', 'StaticGenMethod',
   'Method', 'StaticMethod', 'ClassMembersInit', 'ClassStaticInit', 'Invalid'];
 const SCOPE_TYPES = ['class', 'eval', 'function', 'module', 'script', 'catch', 'block', 'with'];
-// VariableMode; the numbering differs per V8 version
-const MODES_V124 = { 0: 'let', 1: 'const', 2: 'using', 3: 'var', 8: 'private', 9: 'private', 10: 'private', 11: 'private' };
 const MODES = { 0: 'let', 1: 'const', 2: 'using', 3: 'using', 4: 'var' };
 const smiv = (w) => w && w.w8 ? (w.lo === 0 ? w.hi : ((w.lo | 0) >> 1)) : ((w.v | 0) >> 1);
 
-// V8 keeps one shared string per Latin-1 character, laid out in order
-const SINGLE_CHARS_V124 = Array.from({ length: 256 }, (_, c) => ['ro:0:' + (16944 + 24 * c), { type: 'string', value: String.fromCharCode(c) }]);
 const W8_REFS = new Map([
-  ...SINGLE_CHARS_V124,
   ...Object.entries(require('../templates/ro-v12.4-x64.json')),
   ...Object.entries({
-    'root:3': { type: 'uninitialized_value' }, 'root:4': { type: 'undefined' }, 'root:5': { type: 'hole' },
-    'root:6': { type: 'null' }, 'root:7': { type: 'true' }, 'root:8': { type: 'false' },
+    'root:3': { type: 'uninitialized_value' }, 'root:4': { type: 'undefined' }, 'root:5': { type: 'null' },
+    'root:6': { type: 'hole' }, 'root:7': { type: 'true' }, 'root:8': { type: 'false' },
     'root:9': { type: 'string', value: '' }, 'root:171': { type: 'string', value: 'prototype' },
     'root:172': { type: 'string', value: 'name' }, 'root:175': { type: 'string', value: 'value' },
-    'root:629': { type: 'symbol', name: '%class_fields' }, 'root:658': { type: 'symbol', name: 'Symbol.asyncIterator' },
-    'root:746': { type: 'symbol', name: 'Symbol.iterator' },
     'root:414': { type: 'string', value: '_' }, 'root:420': { type: 'string', value: 'e' },
     'root:594': { type: 'string', value: 'BigInt' }, 'root:620': { type: 'string', value: 'current' },
     'root:639': { type: 'string', value: 'done' }, 'root:652': { type: 'string', value: 'Error' },
@@ -45,8 +38,8 @@ const RO_MULTI = require('../templates/ro-multi.json');
 const BASE_ROOTS = [
   ['root:3', { type: 'uninitialized_value' }],
   ['root:4', { type: 'undefined' }],
-  ['root:5', { type: 'hole' }],
-  ['root:6', { type: 'null' }],
+  ['root:5', { type: 'null' }],
+  ['root:6', { type: 'hole' }],
   ['root:7', { type: 'true' }],
   ['root:8', { type: 'false' }],
   ['root:9', { type: 'string', value: '' }],
@@ -124,6 +117,7 @@ class Program {
       this.refs = new Map(this.h.start === 0x18 || this.bcMap <= 43 ? W8_V113_REFS : W8_REFS);
       // a table calibrated for exactly this build (tools/calibrate-jsc.cjs) wins over the guesses
       for (const [k, idx] of Object.entries(RO_MULTI.tables[this.vhash] || {})) this.refs.set(k, { type: 'string', value: RO_MULTI.strs[idx] });
+      for (const [k, sym] of Object.entries(RO_MULTI.runtime?.[this.vhash]?.syms || {})) if (sym === 'null' || sym === 'hole') this.refs.set(k, { type: sym });
       return;
     }
     const fallbackVhash = { 0xa9: 'a8eb6c86', 0xaa: '6ed61d9d', 0xab: '0b16a189', 0xae: 'b327e0e5', 0xb3: '4bb8f07c' }[this.retCode];
@@ -169,12 +163,11 @@ class Program {
     const numMap = this.sfiMap === 17 ? 20 : this.sfiMap + 5;
     const bigIntMap = this.sfiMap === 17 ? 48 : this.bcMap - 2;
     if (m === numMap) { const b = rawBytes(o, 1, this.h.W === 8 ? 2 : 3); return { kind: 'num', value: b.readDoubleLE(0) }; }
-    if (m === bigIntMap) {
-      const b = rawBytes(o, 2, o.size);
-      let v = 0n;
-      for (let i = b.length - 8; i >= 0; i -= 8) v = (v << 64n) | b.readBigUInt64LE(i);
-      return { kind: 'bigint', value: v + 'n' };
-    }
+    if (m === bigIntMap) { const b = rawBytes(o, 2, o.size); // bit 0 of the field before the digits is the sign, the next 30 bits the digit count
+      const field = o.words[1].w8 ? o.words[1].lo >>> 0 : o.words[1].v >>> 0;
+      let n = 0n;
+      for (let i = (field >>> 1 & 0x3fffffff) - 1; i >= 0; i--) n = (n << 64n) | b.readBigUInt64LE(i * 8);
+      return { kind: 'bigint', value: (field & 1 ? '-' : '') + '0x' + n.toString(16).toUpperCase() + 'n' }; }
     if (m === this.objDescMap) return { kind: 'objdesc', obj: o };
     if (o.size === 3 && m >= 600 && o.words[1]?.t === 'raw' && (o.words[2]?.t === 'obj' || o.words[2]?.t === 'root')) return { kind: 'arrdesc', obj: o };
     if ((o.size === 8 && m >= 600 && o.words[1]?.t === 'raw') || (o.size === 9 && m === 12 && o.words[1]?.t === 'raw' && o.words[1].v === 14 && o.words[2]?.t === 'raw')) return { kind: 'classdesc', obj: o };
@@ -195,9 +188,6 @@ class Program {
       hasOuter: !!((f >> (v124 ? 22 : 21)) & 1),
       extSlot: (f >> (v124 ? 26 : 25)) & 1,
       paramCount: smiv(o.words[2]),
-      strict: !!((f >> 5) & 1),
-      // true when the body refers to the function through its own name (a named function expression)
-      selfName: v124 ? [1, 2].includes((f >> 12) & 3) : false,
       names: [], modes: [], paramIdx: [],
       start: null, end: null, fnName: null, outer: null,
     };
@@ -221,7 +211,7 @@ class Program {
     }
     for (let i = 0; i < n; i++) {
       const v = smiv(o.words[p + i]);
-      info.modes.push((v124 ? MODES_V124 : MODES)[v & 15] || 'let');
+      info.modes.push(MODES[v & 15] || 'let');
       const pn = (v >> 6) & 0xffff;
       info.paramIdx.push(null);
     }
@@ -277,7 +267,6 @@ class Program {
             handlers: bo.words[4].t === 'obj' ? this.h.objs[bo.words[4].id] : null,
             srcpos: bo.words[3].t === 'obj' ? this.h.objs[bo.words[3].id] : null,
             frameSize: bo.words[6].lo,
-            newTarget: this.retCode === 0xae ? bo.words[7].lo | 0 : 0, // register holding new.target, or 0
             params: (rawP >= 8 && (rawP & 7) === 0) ? (rawP >> 3) : rawP,
           };
         }
