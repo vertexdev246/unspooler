@@ -7,6 +7,9 @@
  * are recognised so the user is told plainly that support is on the roadmap.
  */
 
+/** Sojson / jsjiami editions sojson.mjs reverses */
+export const SOJSON_EDITIONS = ["V4", "V5", "V6", "V7"];
+
 const count = (s, re) => (s.match(re) || []).length;
 // obfuscator.io's base64 alphabet starts lowercase (raw or \x-escaped)
 const isRc4 = (c) => /%\s*(?:0x100|256)\b/.test(c) || /\^\s*[\w$]+\[\s*\(\s*[\w$]+\[/.test(c);
@@ -263,20 +266,25 @@ const DETECTORS = [
     id: "sojson",
     name: "Sojson / jsjiami",
     url: "https://www.jsjiami.com/",
-    supported: false,
+    supported: true,
+    // the encoder is built on javascript-obfuscator, so its fingerprints fire
+    // too: a version marker decides between the two
+    definitive: (code) => /(?:jsjiami\.com|sojson)\.v\d+/i.test(code),
     test(code) {
       const signals = [];
       const jj = code.match(/jsjiami\.com\.v(\d+)/i);
       if (jj) signals.push(`\`jsjiami.com.v${jj[1]}\` version marker`);
       const so = code.match(/\bsojson\.v(\d+)/i);
       if (so) signals.push(`\`sojson.v${so[1]}\` version marker`);
+      if (/\b__encode\s*=\s*['"](?:jsjiami|sojson)\.com['"]/.test(code)) signals.push("`__encode` marker (unversioned free tool)");
       if (!so && /\bsojson\s*=|\[["']sojson["']\]/.test(code)) signals.push("`sojson` seed variable");
       if (/\b(?:encode_version|version_)\s*=\s*['"]/.test(code)) signals.push("`version_` / `encode_version` seed variable");
       return signals;
     },
     details(code) {
       const m = code.match(/(?:jsjiami\.com\.v|sojson\.v)(\d+)/i);
-      return { edition: m ? `V${m[1]}` : null };
+      const edition = m ? `V${m[1]}` : null;
+      return { edition, ...(edition && !SOJSON_EDITIONS.includes(edition) ? { supported: false } : {}) };
     },
   },
   {
@@ -349,11 +357,12 @@ export function detectObfuscator(code) {
         // A detector can override when its test is definitive on its own
         // (JSFuck: one signal, but nothing else produces []()!+-only files).
         // Otherwise confidence scales with the number of independent signals.
-        confidence: d.confidence ?? (signals.length >= 3 ? "high" : signals.length === 2 ? "medium" : "low"),
+        confidence: d.confidence ?? (d.definitive?.(sample) ? "high" : signals.length >= 3 ? "high" : signals.length === 2 ? "medium" : "low"),
         ...(d.details ? d.details(sample) : {}),
       });
   }
-  candidates.sort((a, b) => b.signals.length - a.signals.length);
+  const definitive = new Set(DETECTORS.filter((d) => d.definitive?.(sample)).map((d) => d.id));
+  candidates.sort((a, b) => definitive.has(b.id) - definitive.has(a.id) || b.signals.length - a.signals.length);
   return { best: candidates[0] || null, candidates };
 }
 

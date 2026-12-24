@@ -1,0 +1,274 @@
+/**
+ * The unspooling loop: look at what the program does and how it is built, apply
+ * one technique, check the result (it parses, it changed, it was not seen
+ * before, it still behaves the same) and start over until nothing applies.
+ * Every accepted step is recorded with the evidence that triggered it.
+ */
+import { deobfuscate, renameCode, looksNatural, parse, generate } from "../deobf.mjs";
+import { detectObfuscator } from "../detect.mjs";
+import { unwrapEncoding } from "../extra/encodings.mjs";
+import { loadSandbox, sameBehaviour } from "./sandbox.mjs";
+import { unpackDynamic, execute, mayGenerateCode } from "./unpack.mjs";
+import { inlineDecoders } from "./decoders.mjs";
+import { foldConstants, inlineProxies, removeDeadBranches, unflattenSwitches, removeAntiDebug, normalizeLiterals } from "./simplify.mjs";
+
+// absent until / unless the VM devirtualizer is part of the build
+const vmModule = await import("../vm/index.mjs").catch(() => null);
+
+export const LIMITS = { iterations: 40, inputBytes: 20 * 1024 * 1024, outputBytes: 40 * 1024 * 1024, timeMs: 90_000, legacyRuns: 3 };
+
+const PASS_TITLES = {
+  unPack: "Unpack Function() packer", unStringEncoding: "Decode escaped strings", unEvalPack: "Decode eval / Function payload",
+  unGnirts: "Fold gnirts string builders", unJsobNameRestore: "Restore original function names", splitVarDecls: "Split joined declarations",
+  splitSequences: "Split comma sequences", obfioStringArray: "Decode the rotated string array", obfioHelpers: "Remove self-defending helpers",
+  obfioStructure: "Undo object storage, dead code and block flattening", unAstScrambler: "Undo AST scrambler", unMinify: "Un-minify",
+  unMovedDeclarations: "Restore moved declarations", functionExpressionsToDeclarations: "Restore function declarations",
+  unLazyFunctions: "Restore lazily defined functions", unControlFlowFlattening: "Unflatten control-flow state machines",
+  unDuplicateLiteralsRemoval: "Inline the shared literal pool", unVariableMasking: "Unmask variables", unStringConcealing: "Reveal concealed strings",
+  unMachinery: "Remove obfuscator runtime", unCalculator: "Inline calculator helpers", unStringSplitting: "Join split strings",
+  unGlobalConcealing: "Reveal concealed globals", unOpaquePredicates: "Remove opaque predicates", unFlatten: "Undo function flattening",
+  unDeadCode: "Remove dead code", unDispatcher: "Undo the function dispatcher", unJsVirtualizer: "Lift js-virtualizer bytecode",
+  unParameterPacking: "Restore packed parameters", gc: "Remove unused obfuscator code", dropWriteOnlyLocals: "Drop write-only locals",
+};
+
+/** names a tool is likely to have produced, as opposed to ones a person wrote */
+export const isMachineName = (name) => /^_0x|^__p_|^[_$]+[\w$]{0,3}$/.test(name) || name.length <= 2 || !looksNatural(name);
+
+const OBFUSCATION_EVIDENCE = /_0x[0-9a-f]{3}|\\x[0-9a-fA-F]{2}|!!\[\]|!\[\]|\(\s*!\s*\+|String\s*\.\s*fromCharCode|\batob\s*\(|["'`]\)?\.split\(["'`]\)\.reverse\(/;
+
+function hash(s) {
+  let a = 0x811c9dc5, b = 0x1000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193);
+    b = Math.imul(b ^ c, 0x85ebca6b);
+  }
+  return `${s.length}:${a >>> 0}:${b >>> 0}`;
+}
+
+const clean = (code) => generate(parse(code));
+
+/**
+ * @returns {Promise<{code:string, steps:object[], trace:?object, disassembly:?string, notes:string[], errors:string[], stats:object}>}
+ */
+export async function unspool(input, options = {}) {
+  const started = Date.now();
+  const limits = { ...LIMITS, ...options.limits };
+  if (input.length > limits.inputBytes) throw new Error(`input is larger than ${limits.inputBytes >> 20} MB`);
+  const steps = [];
+  const notes = [];
+  let errors = [];
+  let stats = {};
+  let disassembly = null;
+  let vmFailure = null;
+  const QuickJS = await loadSandbox();
+  const onStep = options.onStep || (() => {});
+
+  const runs = new Map(); // hash -> sandbox report, so "before" is never re-run
+  const run = (code) => {
+    const key = hash(code);
+    if (!runs.has(key)) runs.set(key, execute(QuickJS, code));
+    return runs.get(key);
+  };
+
+  let code = input;
+  const seen = new Set([hash(code)]);
+  let detected = null;
+  let virtualized = null; // js-virtualizer functions still needing a VM file
+  let recovered = false; // the program came out of an encoding, so its names are original
+  let legacyRuns = 0;
+  let legacyDirty = true;
+  const record = (title, technique, why, before, after) => {
+    const step = { title, technique, why, beforeSize: before.length, afterSize: after.length, code: after };
+    steps.push(step);
+    onStep(step, steps.length - 1);
+  };
+  const accept = (next) => {
+    const key = hash(next);
+    if (seen.has(key) || next.length > limits.outputBytes) return false;
+    seen.add(key);
+    return true;
+  };
+
+  for (let iteration = 0; iteration < limits.iterations; iteration++) {
+    if (Date.now() - started > limits.timeMs) {
+      notes.push(`stopped after ${Math.round(limits.timeMs / 1000)} s; the result is partial`);
+      break;
+    }
+
+    // 0. text-level encodings, which may not even be JavaScript yet
+    const wrapped = unwrapEncoding(code);
+    if (wrapped && accept(wrapped.code)) {
+      record(`Decode ${wrapped.technique}`, "encoding", wrapped.why, code, wrapped.code);
+      code = wrapped.code;
+      recovered = legacyDirty = true;
+      continue;
+    }
+
+    let ast = null;
+    try {
+      ast = parse(code);
+    } catch (e) {
+      if (!steps.length) {
+        // some whole-program encoders are not parseable by Babel; the known
+        // decoders below still get a chance
+        errors.push(`parse: ${e.message}`);
+      } else break;
+    }
+    detected ||= detectObfuscator(code).best?.id ?? null;
+
+    // 1. virtual machine: recover the program from its bytecode
+    if (vmModule && ast && vmModule.isJsConfuserVm(code)) {
+      try {
+        const r = vmModule.devirtualize(code, { rename: false });
+        const lifted = r.code && r.code !== code;
+        // a failure is only worth reporting if nothing else explains the code
+        if (lifted) notes.push(...(r.notes || []));
+        else vmFailure = r.notes || [];
+        if (lifted) disassembly ||= r.disassembly || null;
+        if (lifted && accept(r.code)) {
+          record("Devirtualize bytecode", "vm", `a bytecode interpreter with its own instruction set was found${r.stats ? ` (${Object.entries(r.stats).filter(([, v]) => typeof v === "number").map(([k, v]) => `${k} ${v}`).join(", ")})` : ""}; the bytecode was lifted back to JavaScript`, code, r.code);
+          code = r.code;
+          legacyDirty = true;
+          continue;
+        }
+      } catch (e) {
+        errors.push(`vm: ${e.message}`);
+      }
+    }
+
+    // 2. the exact, tool-specific reversal passes
+    if (legacyDirty && legacyRuns < limits.legacyRuns) {
+      legacyRuns++;
+      legacyDirty = false;
+      const passes = [];
+      try {
+        const r = deobfuscate(code, {
+          rename: false,
+          companions: options.companions,
+          onPass: (name, did, snapshot) => passes.push({ name, did, code: snapshot() }),
+        });
+        errors = r.errors;
+        virtualized = r.virtualized ?? null;
+        for (const [k, v] of Object.entries(r.stats || {})) stats[k] = v;
+        if (/^(jsfuck|packer|jjencode|aaencode|jfogs)$/.test(Object.keys(r.stats || {})[0] || "")) recovered = true;
+        if (r.code !== code && accept(r.code)) {
+          let previous = code;
+          for (const p of passes) {
+            record(PASS_TITLES[p.name] || p.name, p.name, `pattern recognised by the ${p.name} pass (${p.did})`, previous, p.code);
+            previous = p.code;
+          }
+          if (!passes.length && recovered) record("Decode whole-program encoding", "decode", "the entire input is one encoded string", code, r.code);
+          const reformattedOnly = !passes.length && !recovered;
+          code = r.code;
+          if (!reformattedOnly) continue;
+          try {
+            ast = parse(code);
+          } catch {
+            break;
+          }
+        }
+      } catch (e) {
+        if (!ast) throw e;
+        errors.push(`known-obfuscator passes: ${e.message}`);
+      }
+    }
+    if (!ast) break;
+
+    // 3. code generated at run time
+    if (mayGenerateCode(code)) {
+      const r = unpackDynamic(code, { QuickJS, run });
+      if (r && accept(r.code)) {
+        record(r.title, "dynamic-unpack", r.why, code, r.code);
+        code = r.code;
+        legacyDirty = true;
+        legacyRuns = Math.min(legacyRuns, limits.legacyRuns - 1);
+        continue;
+      }
+    }
+
+    // 4. generic, behaviour-preserving techniques
+    const evidence = !!detected || steps.length > 0 || OBFUSCATION_EVIDENCE.test(code);
+    const context = { QuickJS, evidence, isMachineName };
+    const techniques = [
+      ["constant-folding", /["'`\d[\]]/, foldConstants],
+      ["dead-code", /\bif\b|\?|&&|\|\||\bwhile\b|\breturn\b|\bbreak\b|\bcontinue\b|\bthrow\b/, removeDeadBranches],
+      ["string-decoder", /[\w$\]]\s*\(\s*(-\s*)?[\d"'!)]/, inlineDecoders],
+      ["proxy-inlining", /./, inlineProxies],
+      ["control-flow", /\bswitch\b/, unflattenSwitches],
+      ["anti-debug", /debugger/, removeAntiDebug],
+      ["literals", /\\[xu]|\[\s*["']|0[xXbBoO][0-9a-fA-F]/, normalizeLiterals],
+    ];
+    let progressed = false;
+    for (const [technique, hint, apply] of techniques) {
+      if (!hint.test(code)) continue;
+      let result;
+      let next;
+      try {
+        result = apply(ast, context);
+        if (!result) continue;
+        next = clean(generate(ast));
+      } catch (e) {
+        errors.push(`${technique}: ${e.message}`);
+        ast = parse(code);
+        continue;
+      }
+      let verified = false;
+      if (next !== code) {
+        const before = run(code);
+        if (!before.timedOut && before.error?.name !== "SyntaxError") {
+          if (!sameBehaviour(before, run(next))) {
+            notes.push(`${technique}: a rewrite changed the program's behaviour in the sandbox and was discarded`);
+            ast = parse(code);
+            continue;
+          }
+          verified = true;
+        }
+      }
+      if (next === code || !accept(next)) {
+        ast = parse(code);
+        continue;
+      }
+      record(result.title, technique, result.why + (verified ? "; behaviour unchanged in the sandbox" : ""), code, next);
+      code = next;
+      progressed = true;
+      if (technique === "string-decoder" || technique === "control-flow" || technique === "proxy-inlining") legacyDirty = true;
+      break;
+    }
+    if (!progressed && !(legacyDirty && legacyRuns < limits.legacyRuns && steps.length)) break;
+  }
+
+  // readable names last, so every step before it can be compared by name
+  const rename = recovered ? options.rename === true : options.rename !== false;
+  let final = code;
+  try {
+    if (rename) {
+      const r = renameCode(code, detected);
+      final = r.code;
+      if (r.renamed) record("Rename identifiers", "rename", `${r.renamed} machine-generated name(s)`, code, final);
+    } else final = clean(code);
+  } catch (e) {
+    if (!steps.length && errors.some((x) => x.startsWith("parse:"))) throw new Error(errors[0].slice(7));
+    errors.push(`rename: ${e.message}`);
+  }
+
+  // what static reversal could not explain, show by observation
+  const residual = [];
+  const bare = final.replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
+  if (/\beval\s*\(|\bFunction\s*\(\s*[^)\s]/.test(bare)) residual.push("code is still generated at run time");
+  if (/_0x[0-9a-f]{3}/.test(bare)) residual.push("obfuscated names remain");
+  if (/\b(while|for)\s*\([^)]*\)\s*\{?\s*switch\s*\(/.test(bare)) residual.push("a dispatcher loop remains");
+  if (!steps.some((s) => s.technique !== "rename") && detected) residual.push(`${detected} was detected but nothing could be reversed statically`);
+  if (vmFailure && !steps.some((s) => s.technique !== "rename")) {
+    residual.push("a virtual machine could not be lifted");
+    notes.push(...vmFailure);
+  }
+  let trace = null;
+  if (options.trace === true || (options.trace !== false && residual.length)) {
+    const r = run(input);
+    trace = { reason: residual.join("; ") || "requested", events: r.events, ok: r.ok, timedOut: r.timedOut, error: r.error?.message ?? null, generated: r.captures.slice(0, 20).map((c) => ({ kind: c.kind, code: c.code.slice(0, 20000) })) };
+  }
+
+  return { code: final, virtualized, steps, trace, disassembly, notes: [...new Set(notes)], errors, stats, detected, timeMs: Date.now() - started };
+}
+

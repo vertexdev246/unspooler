@@ -124,7 +124,7 @@ export function unpackPacker(code) {
   // signature check
   const sigEnd = code.indexOf("{", i);
   const sig = code.slice(i, sigEnd);
-  if (!/^function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d\s*\)?$/.test(sig)) {
+  if (!/^function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)?$/.test(sig)) {
     fail(`unexpected unpacker parameter list ${JSON.stringify(sig)} — expected (p,a,c,k,e,d)`);
   }
   // scan the stub body (balanced braces)
@@ -216,7 +216,9 @@ export function unpackPacker(code) {
   if (!flat.includes("p=p.replace(newRegExp(") || !flat.includes("returnp")) {
     fail("stub does not contain the known token-replacement loop — unknown packer shape");
   }
-  if (!/\.toString\(/.test(flat) && !/fromCharCode\(/.test(flat) && !/\.charAt\(/.test(flat)) {
+  // Packer 3.0 with plain numbers: the encoder is just `e=String`
+  const plain = /[;{]e=String[;}]/.test(flat) && base <= 10;
+  if (!plain && !/\.toString\(/.test(flat) && !/fromCharCode\(/.test(flat) && !/\.charAt\(/.test(flat)) {
     fail("stub contains no known token encoder (toString / fromCharCode / charAt)");
   }
   const fastDecode = flat.includes("if(!''.replace(/^/,String))") || flat.includes('if(!"".replace(/^/,String))');
@@ -230,7 +232,7 @@ export function unpackPacker(code) {
   let mode;
   if (flat.includes("+161")) mode = "latin1";
   else if (/\.charAt\(/.test(flat) || /fromCharCode\(\s*\w+\s*\+\s*29\s*\)/.test(flat)) mode = "base62";
-  else if (/\.toString\(/.test(flat)) mode = "toString";
+  else if (/\.toString\(/.test(flat) || plain) mode = "toString";
   else fail("stub contains no known token encoder (toString / charAt / fromCharCode)");
   if (mode === "toString" && base > 36) {
     fail(`stub uses n.toString(base) but base ${base} exceeds 36 — unknown packer shape`);

@@ -16,8 +16,8 @@
  *   2. resolve the JS string-literal escapes in that body.
  *
  * The canonical prologues below were extracted byte-exact from the real
- * encoders (test/fixtures/jjencode.cjs / aaencode.cjs); input whose prologue
- * deviates from them is a hard error rather than a guess.
+ * encoders (not included in this repository); input whose prologue deviates
+ * from them is a hard error rather than a guess.
  */
 
 function fail(kind, msg) {

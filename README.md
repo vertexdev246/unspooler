@@ -1,32 +1,103 @@
-# Unspooler
+<h1 align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/hero-still.svg">
+    <img src="docs/images/hero.svg" alt="Unspooler: obfuscated JavaScript in, readable code out" width="100%">
+  </picture>
+</h1>
 
 **Unspooler** unwinds obfuscated JavaScript back into something you can read. Paste
 obfuscated code in, get clean, formatted source out — it runs **entirely in your
-browser**, so nothing is ever uploaded, and the input is only *parsed*, never executed.
+browser**, so nothing is ever uploaded. Where understanding the code means running it,
+it runs only inside an isolated interpreter (see [Safety](#safety)).
 
 > Live: **https://unspooler.pages.dev** · Deployed as a static site on Cloudflare Pages.
 
-<p align="center"><em>Obfuscated in, readable out — no server, no upload.</em></p>
+<p align="center">
+  <a href="https://unspooler.pages.dev">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/app-dark.png">
+      <img src="docs/images/app-light.png" alt="Unspooler turning a wall of JS-Confuser output into 11 readable lines" width="100%">
+    </picture>
+  </a>
+  <br>
+  <em>Obfuscated in, readable out — no server, no upload.</em>
+</p>
 
 ---
 
-## What it reverses
+## How it unspools
 
-Unspooler recognises the obfuscator from its fingerprint and applies the matching
-passes. Supported today:
+The engine works out how the input operates and peels it one layer at a time: analyse,
+pick a technique, apply it, check the result, repeat until nothing applies. Every step
+is listed in the UI with the evidence that triggered it, its size before and after, and
+the code at that point.
+
+Techniques are chosen from structure and behaviour, not from the obfuscator's name:
+
+| Technique | What triggers it |
+| --- | --- |
+| Text encodings | `javascript:` / `data:` URLs, HTML `<script>` carriers, invisible-character and binary-digit encodings. |
+| Run-time unpacking | Anything that ends in `eval`, `Function`, `.constructor` or a timer string: packers, JSFuck-style alphabets, emoji / kaomoji encoders, home-made ciphers. The payload is captured in the sandbox. |
+| String decoders | Side-effect-free functions called with constant arguments, found by dataflow, evaluated in the sandbox and inlined. |
+| Simplification | Constant folding (charcode, base64, XOR …), proxy wrappers and storage objects, opaque predicates, dead code, switch-based flattening, debugger traps, escaped literals. |
+| VM / bytecode | [js-confuser-vm](https://github.com/MichaelXF/js-confuser-vm) bytecode is lifted back to JavaScript, with a disassembly view (`src/vm/`). |
+
+Generic rewrites are compared against the original in the sandbox (same observable
+calls) when the program runs there to completion; a rewrite that changes behaviour is
+discarded. When static reversal is incomplete, a **behaviour trace** shows what the
+program did: the calls it made and the source it generated.
+
+## Tool-specific passes
+
+On top of the generic techniques there are exact reversal passes for known tools:
 
 | Obfuscator | Coverage |
 | --- | --- |
 | **JS-Confuser** | Low / Medium / High presets — string encoding & concealing, control-flow flattening, opaque predicates, dispatcher, global/variable masking, pack, and more. |
 | **javascript-obfuscator** (obfuscator.io) | Default → High — string array (rotation / base64 / RC4 / wrappers), control-flow switch flattening, dead-code, number & string transforms, self-defending. |
+| **Sojson / jsjiami** | V4 – V7 — character-code payload (V4), rotated RC4 / base64 string tables (V5 – V7), control-flow storage, dead branches, self-defence and version checks. See [editions](#sojson--jsjiami-editions). |
 | **JSDefender** | Self-defending eval layers decrypted, constant/JSFuck helpers folded, switch-in-a-loop state machines rebuilt. |
-| **Dean Edwards' packer** | `eval(function(p,a,c,k,e,d){…})` unpacked statically (all token encodings). |
-| **JSFuck** | `[]()!+` programs parsed and recovered. |
-| **jjencode / aaencode** | Symbol / kaomoji encodings decoded statically. |
+| **Dean Edwards' packer**, **JSFuck**, **jjencode / aaencode** | Decoded statically. |
 | **jfogs**, **gnirts**, **js-virtualizer** | Decoded / lifted where the shape is proven. |
 
-Everything is **shape-matched**: constructs that don't match a known obfuscator
-template are left untouched, so Unspooler never guesses and never changes behaviour.
+**js-virtualizer** shuffles its opcode numbers on every build, so its output can only be
+read together with the VM file generated alongside it. Attach that file with **Add VM
+file**; Unspooler asks for it when an input needs one.
+
+## Binary inputs
+
+Open or drop these files:
+
+- **`.jsc`** (V8 cached bytecode: bytenode, Electron) — decompiled to JavaScript, then
+  unspooled like any other input. The decompiler is vendored from
+  [8zav3/jscdec](https://github.com/8zav3/jscdec) (MIT per its `package.json`). V8's
+  bytecode format differs between builds, and recovering names needs a per-build table
+  (`tools/calibrate-jsc.cjs` makes one). Unknown builds are reported, not guessed.
+- **`.asar`** (Electron archives) — the scripts are listed; pick one to unspool.
+
+## Limits
+
+No tool reverses every obfuscation. Expect incomplete results from virtual machines
+other than the ones listed, code that depends on a real browser, server or secret key,
+payloads gated on the environment or time, and unfamiliar control-flow schemes. Names
+that the obfuscator removed cannot be recovered. Very large inputs (around 1 MB of
+obfuscated code) take tens of seconds.
+
+### Sojson / jsjiami editions
+
+| Edition | Status |
+| --- | --- |
+| **V4** (`sojson.v4`, `jsjiami.com.v4`) | Reversed |
+| **V5** (`sojson.v5`, `jsjiami.com.v5`) | Reversed |
+| **V6** (`jsjiami.com.v6`) | Reversed |
+| **V7** (`jsjiami.com.v7`) | Reversed |
+| V1 – V3, V8 and later | **Not supported** — no public samples found. Named by the detector, output left as is. |
+| `jsjiami.com` / `sojson.com` files without a version number | Only as far as they reuse one of the schemes above (one sample seen). |
+
+Debugger traps and console blockers are kept in the output, because removing them
+would change what the program does. Text that cannot be decoded with certainty stays
+encoded and is reported. The samples behind this, and where each came from, are in
+[`test/sojson`](test/sojson/README.md).
 
 ## How it works
 
@@ -37,7 +108,10 @@ browser. The UI ([CodeMirror 6](https://codemirror.net/)) talks to the worker, s
 heavy AST work never blocks the page.
 
 ```
-web/worker-entry.js ──▶ src/deobf.mjs (+ detect, cff, obfio, jsdefender, …)
+web/worker-entry.js ──▶ src/unspool/engine.mjs ──▶ sandbox, generic techniques
+                                             ├─▶ src/deobf.mjs (+ detect, cff, obfio, jsdefender, …)
+                                             └─▶ src/vm/ (bytecode devirtualizer)
+                    ──▶ src/binary/ (.jsc, .asar)
 web/main.js         ──▶ CodeMirror editors, worker wiring
 build.mjs           ──▶ esbuild → dist/  (static, deployable anywhere)
 ```
@@ -46,13 +120,31 @@ build.mjs           ──▶ esbuild → dist/  (static, deployable anywhere)
 
 ```bash
 npm install
+npm test         # test/*.mjs and test/vm/*.mjs
 npm run dev      # builds + serves http://127.0.0.1:8788 (sourcemaps, unminified)
 ```
+
+## Test
+
+```bash
+npm test         # Node 22 or newer; runs every test/**/*.test.mjs
+```
+
+Each program in `web/samples.js` has its expected output in
+`test/samples/<key>.expected.js`. When a change improves an output, update that file.
+CI runs the tests and the build on every pull request.
 
 ## Build
 
 ```bash
 npm run build    # → dist/  (minified static site)
+```
+
+## Test
+
+```bash
+npm test
+npm run samples:sojson   # optional: fetch the public Sojson samples that are not vendored
 ```
 
 ## Deploy to Cloudflare Pages
@@ -74,9 +166,14 @@ GitHub Pages, an S3 bucket).
 
 ## Safety
 
-Unspooler **parses** input with Babel and rewrites the AST. It does **not** execute the
-code it is given — encoders like JSFuck/packer are evaluated with a pure, sandboxed
-sub-evaluator, never the real `eval`. All work happens client-side in a Web Worker.
+Static passes **parse** input with Babel and rewrite the AST. The engine also
+**executes** untrusted code where that is the only way to see what it does — inside
+[QuickJS compiled to WebAssembly](https://github.com/justjake/quickjs-emscripten), in a
+fresh runtime with a memory cap, stack cap and deadline, and with no host functions at
+all: the console, DOM, timers and `require` it sees are recording stand-ins that live
+inside the interpreter. The native `eval` / `Function` of the page are never applied to
+input. All work happens client-side in a Web Worker. Treat the *output* as untrusted
+code all the same: deobfuscating a program does not make it safe to run.
 
 ## License
 

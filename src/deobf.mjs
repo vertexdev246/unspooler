@@ -10,6 +10,7 @@ import * as t from "@babel/types";
 import { base91Decode, bytesToString } from "./util.mjs";
 import { reverseControlFlowFlattening } from "./cff.mjs";
 import { reverseStringArray, cleanObfioHelpers, reverseObfioStructure } from "./obfio.mjs";
+import { reverseSojson } from "./sojson.mjs";
 import { detectObfuscator } from "./detect.mjs";
 import { isJsfuck, unJsfuck } from "./jsfuck.mjs";
 import { unJsVirtualizer } from "./jsvirt-pass.mjs";
@@ -21,6 +22,7 @@ import { unpackPacker } from "./packer.mjs";
 import { decodeJjencode, decodeAaencode } from "./jjencode.mjs";
 import { isJfogs, unJfogs } from "./jfogs.mjs";
 import { unGnirts } from "./gnirts.mjs";
+import { GATES, collectFacts } from "./gates.mjs";
 
 const require = (await import("module")).createRequire(import.meta.url);
 export const parser = require("@babel/parser");
@@ -207,6 +209,14 @@ function nodeCode(node) {
 
 const passes = [];
 const pass = (name, fn) => passes.push({ name, fn });
+
+/* ================================================================== *
+ * Sojson / jsjiami V4–V7 — see sojson.mjs. First, while the           *
+ * rotation and decoder templates are still exactly as emitted.         *
+ * ================================================================== */
+pass("sojson", (ast, ctx) => {
+  reverseSojson(ast, ctx, canRunAtTopLevel);
+});
 
 /* ================================================================== *
  * 0. un-Pack (MEDIUM+): the whole program became                      *
@@ -638,9 +648,9 @@ pass("splitVarDecls", (ast) => {
  * statements the obfuscators merged ("simplify" in obfuscator.io).     *
  * ================================================================== */
 pass("splitSequences", (ast, ctx) => {
-  // obfuscator.io only: JS-Confuser's CFF reverser relies on comma-merged
+  // obfuscator.io (and Sojson, built on it) only: JS-Confuser's CFF reverser relies on comma-merged
   // state updates (normalize splits sequences for everyone at the end)
-  if (ctx.detected !== "javascript-obfuscator") return;
+  if (ctx.detected !== "javascript-obfuscator" && ctx.detected !== "sojson") return;
   const inList = (p) => p.parentPath.isBlockStatement() || p.parentPath.isProgram() || p.parentPath.isSwitchCase();
   traverse(ast, {
     ExpressionStatement: {
@@ -674,7 +684,7 @@ pass("obfioHelpers", (ast, ctx) => {
   cleanObfioHelpers(ast, ctx);
 });
 pass("obfioStructure", (ast, ctx) => {
-  reverseObfioStructure(ast, ctx, { foldNumbers: ctx.detected === "javascript-obfuscator" || ctx.detected === "jsdefender" });
+  reverseObfioStructure(ast, ctx, { foldNumbers: ["javascript-obfuscator", "jsdefender", "sojson"].includes(ctx.detected) });
 });
 
 /* ================================================================== *
@@ -3563,43 +3573,66 @@ pass("rename", (ast, ctx, options = {}) => {
     }
   }
 
+  // Babel's scope.rename() re-traverses the whole owning scope for every single
+  // binding (quadratic on large programs). The crawl above already recorded
+  // every reference and write of each binding, so rewrite those nodes directly.
   let renamed = 0;
+  const scopes = new Set();
   traverse(ast, {
-    Program: {
-      enter(programPath) {
-        programPath.scope.crawl();
-        // collect scopes deterministically via traversal
-        const scopes = new Set();
-        traverse(ast, {
-          enter(path) {
-            if (path.scope) scopes.add(path.scope);
-          },
-        });
-
-        for (const scope of scopes) {
-          for (const [name, binding] of Object.entries(scope.bindings)) {
-            if (name === "undefined" || name === "eval" || name === "arguments")
-              continue;
-            if (binding.kind === "module") continue;
-            // a class declaration's own-name binding inside the class shares
-            // its id node with the outer binding: renamed together below
-            if (!options.renameAll && looksNatural(name)) continue; // keep real names (obfuscator.io keeps globals)
-            const isClass = binding.path.isClassDeclaration();
-            if (isClass && scope.path === binding.path) continue; // the class-internal one
-            try {
-              const fresh = nextName();
-              const inner = isClass ? binding.path.scope.getOwnBinding(name) : null;
-              scope.rename(name, fresh);
-              if (inner && inner !== binding) binding.path.scope.rename(name, fresh);
-              renamed++;
-            } catch {
-              /* keep original name on failure */
-            }
-          }
-        }
-      },
+    enter(path) {
+      if (path.scope) scopes.add(path.scope);
     },
   });
+  const edits = []; // [identifierNode, newName], applied after all are collected
+  for (const scope of scopes) {
+    for (const [name, binding] of Object.entries(scope.bindings)) {
+      if (name === "undefined" || name === "eval" || name === "arguments") continue;
+      if (binding.kind === "module") continue;
+      if (!options.renameAll && looksNatural(name)) continue; // keep real names (obfuscator.io keeps globals)
+      const isClass = binding.path.isClassDeclaration();
+      if (isClass && scope.path === binding.path) continue; // the class-internal one
+      const nodes = new Set([binding.identifier]);
+      const inner = isClass ? binding.path.scope.getOwnBinding(name) : null;
+      for (const b of inner && inner !== binding ? [binding, inner] : [binding]) {
+        nodes.add(b.identifier);
+        for (const r of b.referencePaths) {
+          if (r.isIdentifier()) nodes.add(r.node);
+          else {
+            const id = r.getBindingIdentifiers?.()[name]; // e.g. an exported declaration
+            if (id) nodes.add(id);
+          }
+        }
+        for (const w of b.constantViolations) {
+          const ids = w.getAssignmentIdentifiers ? w.getAssignmentIdentifiers() : {};
+          const all = w.getBindingIdentifiers(true)[name] || [];
+          if (ids[name]) nodes.add(ids[name]);
+          for (const id of [].concat(all)) nodes.add(id);
+          if (w.isUpdateExpression() && w.node.argument.type === "Identifier" && w.node.argument.name === name) nodes.add(w.node.argument);
+          if (w.isForXStatement()) for (const id of [].concat(w.get("left").getBindingIdentifiers(true)[name] || [])) nodes.add(id);
+        }
+      }
+      const fresh = nextName();
+      for (const node of nodes) if (node.name === name) edits.push([node, fresh]);
+      renamed++;
+    }
+  }
+  for (const [node, fresh] of edits) node.name = fresh;
+  // labels are not scope bindings; rename machine-made ones per label statement
+  let labels = 0;
+  traverse(ast, {
+    LabeledStatement(path) {
+      const old = path.node.label.name;
+      if (!/^_0x/.test(old)) return;
+      const fresh = `label${++labels}`;
+      path.traverse({
+        "BreakStatement|ContinueStatement"(p) {
+          if (p.node.label?.name === old) p.node.label.name = fresh;
+        },
+      });
+      path.node.label.name = fresh;
+    },
+  });
+  recrawl(ast);
   ctx.stats.rename = { renamed };
 });
 
@@ -3608,6 +3641,26 @@ pass("rename", (ast, ctx, options = {}) => {
 /** passes that only tidy the final result: run once, after the fixpoint */
 const FINAL_PASSES = new Set(["normalize", "rePack", "rename"]);
 const MAX_ROUNDS = 12; // rounds only continue while the code still changes
+
+/** "key 3" for every counter a pass just recorded as non-zero */
+function changedStats(before, after) {
+  const out = [];
+  for (const [group, value] of Object.entries(after)) {
+    if (value === before[group] || !value || typeof value !== "object") continue;
+    for (const [k, v] of Object.entries(value)) if (typeof v === "number" && v > 0) out.push(`${k} ${v}`);
+  }
+  return out;
+}
+
+/** the identifier-renaming pass on its own (the unspooler applies it last) */
+export function renameCode(code, detected = null, options = {}) {
+  const ast = parse(code);
+  const ctx = { stats: {}, errors: [], detected };
+  passes.find((p) => p.name === "rename").fn(ast, ctx, options);
+  return { code: generate(ast), renamed: ctx.stats.rename?.renamed ?? 0 };
+}
+
+export { looksNatural, canRunAtTopLevel };
 
 /**
  * Run the reversal passes to a fixpoint: undoing one layer can expose
@@ -3627,7 +3680,17 @@ export function runAllPasses(ast, ctx, options = {}) {
     const t0 = timing ? performance.now() : 0;
     const traceBefore = trace && process.env.PASSTRACE_DUMP ? generate(ast) : null;
     try {
+      const gate = GATES[name];
+      if (gate && !gate.needs(collectFacts(ast.program), c)) {
+        gate.skipped?.(c);
+        return;
+      }
+      const statsBefore = options.onPass ? { ...c.stats } : null;
       fn(ast, c, options);
+      if (statsBefore) {
+        const did = changedStats(statsBefore, c.stats);
+        if (did.length) options.onPass(name, did.join(", "), () => generate(ast));
+      }
       if (trace) {
         if (traceBefore !== null && generate(ast).includes(trace) !== traceHas) process.getBuiltinModule("fs").writeFileSync(process.env.PASSTRACE_DUMP, traceBefore);
         const has = generate(ast).includes(trace);
@@ -3649,6 +3712,12 @@ export function runAllPasses(ast, ctx, options = {}) {
   };
   const core = passes.filter((p) => !FINAL_PASSES.has(p.name));
   let before = generate(ast);
+  // From round 1 on (the AST is small by then) remember which passes did
+  // nothing, and on exactly which program. Passes are deterministic, so running
+  // one again on the same program does nothing again: skip it. This makes the
+  // round that only confirms the fixpoint nearly free.
+  const noop = new Map(); // name -> { code, errors }
+  let current = before;
   for (let round = 0; round < MAX_ROUNDS; round++) {
     const roundCtx = { ...ctx, stats: {}, errors: [] };
     traceRound = round;
@@ -3658,13 +3727,27 @@ export function runAllPasses(ast, ctx, options = {}) {
         stopped = true;
         break;
       }
+      if (round === 0) {
+        runPass(name, fn, roundCtx);
+        continue;
+      }
+      const memo = noop.get(name);
+      if (memo && memo.code === current) {
+        roundCtx.errors.push(...memo.errors);
+        continue;
+      }
+      const nErrors = roundCtx.errors.length;
       runPass(name, fn, roundCtx);
+      const out = generate(ast);
+      if (out === current) noop.set(name, { code: current, errors: roundCtx.errors.slice(nErrors) });
+      current = out;
     }
     merge(ctx.stats, roundCtx.stats);
     ctx.errors = roundCtx.errors;
     if (roundCtx.packed) ctx.packed = true;
     if (stopped) return;
-    const after = generate(ast);
+    const after = round === 0 ? generate(ast) : current;
+    current = after;
     if (after === before) break;
     before = after;
   }
@@ -3692,19 +3775,28 @@ export function deobfuscate(code, options = {}) {
   const ctx = { stats: {}, errors: [], detected: detectObfuscator(code).best?.id ?? null };
   // companion files (e.g. a js-virtualizer VM): deobfuscate them too, then
   // read their opcode tables
-  if (options.companions && options.companions.length) {
-    ctx.jsvTables = [];
-    for (const text of options.companions) {
-      let table = opNamesFromVmSource(text);
-      if (!table) {
-        try { table = opNamesFromVmSource(deobfuscate(text, { rename: false }).code); } catch { table = null; }
+  // (only once a virtualized function turns up: deobfuscating a VM takes seconds)
+  const companions = options.companions || [];
+  let tables = null;
+  ctx.jsv = {
+    companions: companions.length,
+    tables() {
+      if (tables) return tables;
+      tables = [];
+      for (const text of companions) {
+        let table = opNamesFromVmSource(text);
+        if (!table) {
+          try { table = opNamesFromVmSource(deobfuscate(text, { rename: false }).code); } catch { table = null; }
+        }
+        if (table) tables.push(table);
       }
-      if (table) ctx.jsvTables.push(table);
-    }
-  }
+      return tables;
+    },
+    unresolved: null, // set by unJsVirtualizer; shared by every round's ctx
+  };
   runAllPasses(ast, ctx, options);
   const out = generate(ast);
-  return { code: out, stats: ctx.stats, errors: ctx.errors };
+  return { code: out, stats: ctx.stats, errors: ctx.errors, virtualized: ctx.jsv.unresolved };
 }
 
 /**
@@ -3731,6 +3823,7 @@ function canRunAtTopLevel(body) {
     if (typeof node.type !== "string") return false;
     if (node.type === "ThisExpression" || (node.type === "Identifier" && node.name === "arguments")) return isTop;
     if (node.type === "Identifier" && node.name === "eval") return true; // direct vs indirect eval
+    if (node.type === "ReturnStatement" && isTop) return true; // also inside if / try / loops
     // nested function boundaries restart the "top level" meaning
     if (node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression" || node.type === "ClassDeclaration" || node.type === "ClassExpression")
       isTop = false;

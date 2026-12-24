@@ -1,0 +1,2 @@
+const path = require("path"); const { EventEmitter } = require("events"); class Bus extends EventEmitter { fire(n, ...a) { return this.emit(n, ...a) ? "sent" : "none"; } }
+const b = new Bus(); b.on("x", function (v, w = 2) { console.log(this === b, v, w); }); b.once("x", v => console.log("once", v)); console.log(b.fire("x", 1), b.fire("x", 3, 4), b.fire("y")); module.exports = { Bus, join: (...p) => path.posix.join(...p) }; console.log(module.exports.join("a", "../b"), Object.keys(exports).length, typeof __filename);

@@ -18,6 +18,7 @@
  * (reason pushed to ctx.errors): no guessing.
  */
 import * as t from "@babel/types";
+import { hasCffCandidate } from "./gates.mjs";
 const require = (await import("module")).createRequire(import.meta.url);
 const traverse = require("@babel/traverse").default;
 const generate = require("@babel/generator").default;
@@ -268,6 +269,9 @@ function makeEval(m, statesBindingOf) {
 export function reverseControlFlowFlattening(ast, ctx) {
   let total = 0;
   for (let round = 0; round < 60; round++) {
+    // a confirming round costs a full scope crawl; skip it when no function
+    // of the machine shape is left
+    if (!hasCffCandidate(ast.program)) break;
     const n = reverseOneRound(ast, ctx);
     if (!n) break;
     total += n;

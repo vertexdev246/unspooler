@@ -140,12 +140,24 @@ select {
 .cm-editor.cm-focused { outline: none; }
 .cm-gutters { border-right: 1px solid var(--border); }
 
-/* status overlay (errors / spinner) */
+/* attached js-virtualizer VM file */
+.vm-bar {
+  display: flex; align-items: center; gap: 8px; padding: 6px 12px; font-size: 12.5px;
+  border-bottom: 1px solid var(--border); background: var(--panel); flex: none;
+}
+.vm-bar[hidden] { display: none; }
+.vm-label { color: var(--muted); flex: none; }
+.vm-name { font-family: var(--mono); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vm-bar .linklike { margin-left: auto; flex: none; }
+
+/* status overlay (errors / spinner / notices) */
 .status {
   position: absolute; inset: auto 12px 12px 12px; padding: 10px 12px; border-radius: 8px;
   border: 1px solid var(--border); background: var(--panel); color: var(--text);
   font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.12);
 }
+.status.notice { border-color: var(--warn); }
+.status-actions { display: flex; gap: 12px; margin-top: 8px; }
 .status.error { border-color: var(--danger); color: var(--danger); }
 .spinner {
   display: inline-block; width: 13px; height: 13px; margin-right: 8px; vertical-align: -2px;
@@ -168,3 +180,28 @@ select {
   .brand-tag { display: none; }
   .btn kbd { display: none; }
 }
+
+/* ---- results drawer: steps, files, trace, disassembly ---- */
+.drawer { flex: none; height: 30vh; min-height: 140px; display: flex; flex-direction: column; border-top: 1px solid var(--border); }
+.drawer[hidden], .drawer [hidden] { display: none; }
+.tabs { display: flex; gap: 14px; }
+.tab {
+  border: none; background: none; padding: 0; cursor: pointer; font-family: inherit;
+  font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em;
+}
+.tab.active { color: var(--text); box-shadow: 0 8px 0 -6px var(--accent); }
+.drawer-body { flex: 1 1 auto; min-height: 0; overflow: auto; margin: 0; }
+pre.drawer-body { padding: 10px 12px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.items { list-style: none; padding: 0; }
+.items .item button {
+  display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; width: 100%; text-align: left;
+  padding: 6px 12px; border: none; border-bottom: 1px solid var(--border); background: none;
+  color: var(--text); font-family: inherit; font-size: 13px; cursor: pointer;
+}
+.items .item button:hover { background: var(--panel); }
+.items .item.active button { background: var(--badge-bg); }
+.item-title { font-weight: 500; overflow-wrap: anywhere; }
+.item-meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.item-detail { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
+.items .failed .item-detail { color: var(--danger); }
+.items .note { padding: 6px 12px; color: var(--muted); font-size: 12px; }
