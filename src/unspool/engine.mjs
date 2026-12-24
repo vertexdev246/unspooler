@@ -10,6 +10,7 @@ import { devirtualizeScopeVm } from "../scopevm/index.mjs";
 import { devirtualizeStackVm } from "../pe/index.mjs";
 import { unwrapEncoding } from "../extra/encodings.mjs";
 import { loadSandbox, sameBehaviour } from "./sandbox.mjs";
+import { unwrapFunctions } from "./unwrap.mjs";
 import { unpackDynamic, execute, mayGenerateCode } from "./unpack.mjs";
 import { inlineDecoders } from "./decoders.mjs";
 import { foldConstants, inlineProxies, removeDeadBranches, unflattenSwitches, removeAntiDebug, normalizeLiterals } from "./simplify.mjs";
@@ -290,6 +291,7 @@ export async function unspool(input, options = {}) {
     const evidence = !!detected || steps.length > 0 || OBFUSCATION_EVIDENCE.test(code);
     const context = { QuickJS, evidence, isMachineName };
     const techniques = [
+      ["unwrap-functions", /=>/, (a) => unwrapFunctions(a, { deadline: started + limits.timeMs })],
       ["constant-folding", /["'`\d[\]]/, foldConstants],
       ["dead-code", /\bif\b|\?|&&|\|\||\bwhile\b|\breturn\b|\bbreak\b|\bcontinue\b|\bthrow\b/, removeDeadBranches],
       ["string-decoder", /[\w$\]]\s*\(\s*(-\s*)?[\d"'!)]/, inlineDecoders],
