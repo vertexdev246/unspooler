@@ -7,6 +7,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { readAsar } from "./asar.mjs";
+import { analyzeBinary } from "./index.mjs";
 
 const RESERVED = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(?:\.|$)/i;
 
@@ -57,4 +59,22 @@ export function writeEntries(entries, outDir) {
     }
   }
   return { written, skipped };
+}
+
+/**
+ * Extract an .asar archive to `outDir`. Each bytecode file also gets its
+ * decompiled source next to it, as `<name>.js`.
+ * -> { written, skipped, decompiled: string[], failed: [{ path, error }] }
+ */
+export function extractAsar(bytes, outDir) {
+  const bytecode = analyzeBinary(bytes).files.filter((f) => f.kind === "jsc");
+  const sources = bytecode.filter((f) => f.code !== undefined).map((f) => ({ path: `${f.path}.js`, data: f.code }));
+  const { written, skipped } = writeEntries([...readAsar(bytes), ...sources], outDir);
+  const done = new Set(written);
+  return {
+    written,
+    skipped,
+    decompiled: sources.map((s) => s.path).filter((p) => done.has(p)),
+    failed: bytecode.filter((f) => f.error).map(({ path, error }) => ({ path, error })),
+  };
 }
