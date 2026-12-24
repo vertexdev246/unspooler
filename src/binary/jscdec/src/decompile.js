@@ -131,6 +131,8 @@ class FnDec {
 
     this.insns = disasm(bc.bytes);
     this.at = new Map(this.insns.map((x, i) => [x.off, i]));
+    // a function that reads itself by name must not have a variable hiding that name
+    if (f.self && this.insns.some((x) => /^(Ldar|Mov)$/.test(x.name) && x.ops[0] === -2)) unit.taken.add(f.self);
     const handlers = this.userHandlers(prog.handlerTable(bc));
     this.handlerRanges = handlers;
     const blocks = this.makeBlocks(handlers);
@@ -389,7 +391,9 @@ class FnDec {
     const sc = this.prog.scope(sv.obj);
     const unit = this.unit;
     const obj = this.inLoop(off) ? 'ctx' + ++unit.sites : null;
-    const c = { names: sc.names.map((x) => x ?? ''), extSlot: sc.extSlot, obj, vars: [], priv: [] };
+    const names = sc.names.map((x) => x ?? '');
+    if (sc.selfInContext) names.push(this.sfi.name);
+    const c = { names, extSlot: sc.extSlot, obj, vars: [], priv: [] };
     c.vars = c.names.map((n) => { const u = unit.unique(n); return obj ? obj + '.' + u : u; });
     if (obj) { this.f.decls.push(obj); this.f.own.add(obj); }
     else this.f.decls.push(...c.vars);
@@ -558,7 +562,8 @@ class FnDec {
       const pre = (asyn ? 'async ' : '') + (gen ? '*' : '');
       const accessor = /Getter/.test(kind) ? 'get ' : /Setter/.test(kind) ? 'set ' : '';
       const head = (key) => `${accessor}${pre}${key}(${params}) ${this.braces(body)}`;
-      const key = propName(name || 'm');
+      // an accessor with a computed name has none yet; $accessor names it
+      const key = propName(name || (accessor ? '' : 'm'));
       if (accessor) bare = `Object.getOwnPropertyDescriptor({ ${head(key)} }, ${quote(name)}).${accessor.trim()}`;
       else bare = `({ ${head(key)} })[${quote(name || 'm')}]`;
       if (!info.captured.size && !accessor) method = head;
@@ -1007,6 +1012,8 @@ class FnDec {
       case 'CallRuntime': effect.store = store; effect.raw = raw; return this.lowerRuntime(ins, st, set, effect);
       case 'CallJSRuntime': {
         const args = this.regList(st, o[1], o[2]);
+        // super(...a, b): the arguments were collected into an array first
+        if (unit.table.js[o[0]] === 'reflect_construct' && st.regs.get(o[1])?.sup) return void set(apply(2, 19, atom('super'), 19, '(', [args[1]], true));
         const fn = { reflect_construct: 'Reflect.construct', reflect_apply: 'Reflect.apply' }[unit.table.js[o[0]]];
         return void set(fn ? apply(2, 19, atom(fn), 19, '(', args, false) : unit.unsupported('JSRuntime ' + o[0]));
       }

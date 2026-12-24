@@ -118,6 +118,7 @@ class Program {
       // a table calibrated for exactly this build (tools/calibrate-jsc.cjs) wins over the guesses
       for (const [k, idx] of Object.entries(RO_MULTI.tables[this.vhash] || {})) this.refs.set(k, { type: 'string', value: RO_MULTI.strs[idx] });
       for (const [k, sym] of Object.entries(RO_MULTI.runtime?.[this.vhash]?.syms || {})) if (sym === 'null' || sym === 'hole') this.refs.set(k, { type: sym });
+      this._fillSingleCharacters();
       return;
     }
     const fallbackVhash = { 0xa9: 'a8eb6c86', 0xaa: '6ed61d9d', 0xab: '0b16a189', 0xae: 'b327e0e5', 0xb3: '4bb8f07c' }[this.retCode];
@@ -129,6 +130,24 @@ class Program {
       }
     } else {
       this.refs = new Map(this.sfiMap === 17 ? BASE_ROOTS_V142 : W4_REFS);
+    }
+  }
+
+  /**
+   * V8 lays out one shared string per Latin-1 character at a fixed stride. The tables only
+   * list some of them, so place the others, provided every listed one agrees on the origin.
+   */
+  _fillSingleCharacters() {
+    const STRIDE = 24;
+    const listed = [];
+    for (const [k, r] of this.refs) {
+      const at = /^ro:0:(\d+)$/.exec(k);
+      if (at && r.type === 'string' && r.value.length === 1 && r.value.charCodeAt(0) < 256) listed.push(at[1] - STRIDE * r.value.charCodeAt(0));
+    }
+    if (listed.length < 2 || listed.some((origin) => origin !== listed[0])) return;
+    for (let c = 0; c < 256; c++) {
+      const k = 'ro:0:' + (listed[0] + STRIDE * c);
+      if (!this.refs.has(k)) this.refs.set(k, { type: 'string', value: String.fromCharCode(c) });
     }
   }
 
@@ -188,6 +207,8 @@ class Program {
       hasOuter: !!((f >> (v124 ? 22 : 21)) & 1),
       extSlot: (f >> (v124 ? 26 : 25)) & 1,
       paramCount: smiv(o.words[2]),
+      // a named function expression whose own name is captured keeps it in the slot after the variables
+      selfInContext: type === 2 && ((f >> 12) & 3) === 2,
       names: [], modes: [], paramIdx: [],
       start: null, end: null, fnName: null, outer: null,
     };
