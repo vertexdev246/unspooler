@@ -5,6 +5,7 @@ import * as opt from "../vm/opt.mjs";
 import { optimise } from "../scopevm/lift.mjs";
 import { tidy } from "../scopevm/tidy.mjs";
 import { CodeGen } from "../vm/codegen.mjs";
+import { decideKnown, dropRegions } from "./known.mjs";
 import { restyle } from "./restyle.mjs";
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;
@@ -301,7 +302,7 @@ function separateHandlers(fns) {
 }
 
 /** @returns {{params: object[], body: object[]}} of the first function */
-export function polishFunction(fns, reserved = []) {
+export function polishFunction(fns, reserved = [], deep = false) {
   for (let round = 0; round < 20; round++) {
     markStable(fns);
     optimise(fns);
@@ -313,6 +314,7 @@ export function polishFunction(fns, reserved = []) {
     changed = numbers(fns) || changed;
     changed = sinkTails(fns) || changed;
     changed = markStable(fns) || changed;
+    if (deep) changed = [decideKnown(fns), dropRegions(fns)].some(Boolean) || changed;
     if (!changed) break;
   }
   mergeSteps(fns);
@@ -324,8 +326,8 @@ export function polishFunction(fns, reserved = []) {
   return { params, body: restyle(tidy(body)) };
 }
 
-export function polish(fns, reserved = []) {
-  const { body } = polishFunction(fns, reserved);
+export function polish(fns, reserved = [], deep = false) {
+  const { body } = polishFunction(fns, reserved, deep);
   const returns = body.some(hasReturn);
   return returns ? [t.expressionStatement(t.callExpression(t.functionExpression(null, [], t.blockStatement(body)), []))] : body;
 }

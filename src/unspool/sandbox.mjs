@@ -74,6 +74,10 @@ const PRELUDE = String.raw`
         if (k === "toString" || k === "valueOf") return function () { return ""; };
         if (k === "length") return 0;
         if (k === "then") return undefined;
+        // questions a guard asks, answered as an ordinary machine would
+        if (k === "webdriver") return false;
+        if (path === "navigator" && (k === "language" || k === "languages")) return k === "language" ? "en-US" : (store[k] = ["en-US", "en"]);
+        if (path === "process" && k === "env") return (store[k] = {});
         if (depth > 6) return undefined;
         return (store[k] = stub(path + "." + k, depth + 1));
       },
@@ -174,6 +178,26 @@ const PRELUDE = String.raw`
     hookCtor(Object.getPrototypeOf(async function () {}).constructor);
     hookCtor(Object.getPrototypeOf(function* () {}).constructor);
   } catch (e) {}
+  var texts = [];
+  // what a function's text was before the probes were put into it: every probe
+  // is an opening with a number and one closing parenthesis
+  function withoutProbes(v) {
+    var out = "", open = [], depth = 0, m;
+    for (var i = 0; i < v.length; i++) {
+      if (v[i] === "_" && (m = /^__unspoolText\(\d+,/.exec(v.substr(i, 40)))) { push(open, depth++); i += m[0].length - 1; continue; }
+      if (v[i] === "(") depth++;
+      else if (v[i] === ")" && open.length && --depth === open[open.length - 1]) { open.pop(); continue; }
+      else if (v[i] === ")" && !open.length) depth--;
+      out += v[i];
+    }
+    return out;
+  }
+  define(g, "__unspoolText", { value: function (i, v) {
+    if (typeof v !== "string" || !/^\s*(async\b|function\b|class\b|\(|[\w$]+\s*=>)/.test(v)) return v;
+    if (v.indexOf("__unspoolText(") >= 0) v = withoutProbes(v);
+    if (texts.length < 5000 && v.length < 1e6) push(texts, [i, v]);
+    return v;
+  } });
   define(g, "__unspoolCapture", { value: function (x) { capture("eval", x); return x; } });
   if (hookEval) g.eval = function (x) { capture("eval", x); return E(x); };
 
@@ -185,9 +209,10 @@ const PRELUDE = String.raw`
     var globals = {};
     names(g).forEach(function (n) {
       if (baseline.indexOf(n) >= 0) return;
+      budget = 0;
       try { var v = g[n]; globals[n] = typeof v === "function" ? "[function]" : fmt(v, 1, []); } catch (e) { globals[n] = "?"; }
     });
-    return J({ events: events, captures: captures, globals: globals });
+    return J({ events: events, captures: captures, globals: globals, texts: texts });
   } });
 })
 `;

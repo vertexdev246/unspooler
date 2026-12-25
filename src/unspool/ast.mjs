@@ -70,7 +70,7 @@ export function literalTruth(n) {
 }
 
 /** does this subtree use only names it declares itself, plus safe builtins? */
-export function isSelfContained(path, extraAllowed = null) {
+export function isSelfContained(path, extraAllowed = null, extraGlobals = null) {
   let ok = true;
   const root = path.node;
   const inside = (b) => {
@@ -85,7 +85,7 @@ export function isSelfContained(path, extraAllowed = null) {
       if (!p.findParent((q) => q.isFunction() && !q.isArrowFunctionExpression() && inSubtree(q, root))) (ok = false), p.stop();
     } else if (b) {
       if (!inside(b) && !extraAllowed?.has(b)) (ok = false), p.stop();
-    } else if (!SAFE_GLOBALS.has(name)) (ok = false), p.stop();
+    } else if (!SAFE_GLOBALS.has(name) && !extraGlobals?.has(name)) (ok = false), p.stop();
   };
   const visitor = {
     ReferencedIdentifier: check,
