@@ -27,9 +27,17 @@ class Jump { constructor(jump, label) { this.jump = jump; this.label = label; } 
 export class Env {
   constructor(scope, p) {
     this.scope = scope;
+    this.born = undefined;
     this.v = new Array(scope.names.size);
     this.p = p;
   }
+}
+/** object -> number; most of them are environments, which know theirs */
+class Order {
+  others = new WeakMap();
+  get(o) { return o instanceof Env ? o.born : this.others.get(o); }
+  has(o) { return this.get(o) !== undefined; }
+  set(o, n) { if (o instanceof Env) o.born = n; else this.others.set(o, n); }
 }
 let scopeIds = 0;
 class Scope {
@@ -38,6 +46,7 @@ class Scope {
     this.names = new Map();
     this.parent = parent;
     this.isFunction = isFunction;
+    this.strict = !!parent?.strict;
   }
   add(n) { if (!this.names.has(n)) this.names.set(n, this.names.size); }
 }
@@ -45,6 +54,7 @@ class Scope {
 /** object literals and arrays filled under keys that are program values */
 export const ENTRIES = Symbol("entries");
 export const BLOCKED = new Set(["__proto__", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"]);
+const MODULE_NAMES = new Set(["require", "module", "exports", "__filename", "__dirname"]);
 const isObj = (v) => v !== null && (typeof v === "object" || typeof v === "function");
 export const isPlain = (v) => {
   if (v === null || typeof v !== "object" || v instanceof Sym || v instanceof Env) return false;
@@ -57,14 +67,20 @@ const NATIVE_PROTOS = new Set([Map, Set, WeakMap, WeakSet, RegExp, Date, Promise
 
 export const STRUCTURAL = new Set(["push", "pop", "shift", "unshift", "slice", "splice", "concat", "reverse", "map", "forEach", "filter", "fill", "at", "entries", "keys", "values", "flat"]);
 const IDENT = /^[A-Za-z_$][\w$]*$/;
+const yesOrNo = (e) => e instanceof Sym && ((e.k === "un" && e.op === "!") || (e.k === "bin" && /^([!=]==?|[<>]=?|in|instanceof)$/.test(e.op)));
 const lengthOfArgs = (e) => e instanceof Sym && e.k === "member" && e.obj instanceof Sym && e.obj.k === "args" && e.key === "length";
 
 export class Evaluator {
-  constructor({ maxSteps = 4e8, deadline = Infinity } = {}) {
+  constructor({ maxSteps = 4e8, deadline = Infinity, machine = [], deep = false, source = null } = {}) {
+    this.source = source;
+    this.machine = machine;
+    this.deep = deep; // interpreters that call themselves, see nested.mjs
+    this.pool = null;
+    this.born = []; // everything made while booting
     this.budget = maxSteps;
     this.deadline = deadline;
     this.meta = new WeakMap(); // interpreted function -> {node, env, scope}
-    this.order = new WeakMap(); // object -> allocation number
+    this.order = new Order(); // object -> allocation number
     this.count = 0;
     this.reports = new WeakSet(); // errors the runtime made on purpose
     // finding the words for an error can take longer than everything else, and
@@ -72,7 +88,8 @@ export class Evaluator {
     this.vague = new WeakSet();
     this.exact = false;
     this.lifting = false;
-    this.haltLoop = null;
+    this.haltLoops = new Set(); // the dispatch loop and its copies
+    this.loopParts = new Map(); // scope of a loop -> how to run one iteration of it
     this.ancestors = new Map(); // statement around the loop -> resumption
     this.trip = null; // a `try` that throws as soon as it is entered
     this.tripped = null;
@@ -86,8 +103,22 @@ export class Evaluator {
     if ((this.budget & 1023) === 0 && Date.now() > this.deadline) throw new PeError("time limit reached");
   }
 
-  alloc(o, node) {
+  /**
+   * Number a new object. Steps that are carried out a second time to get back
+   * into the middle of them (see nested.mjs) have to end up with the very same
+   * objects, so there the ones of the first time are handed out again.
+   */
+  keep(o) {
+    const { pool } = this;
+    if (pool && pool.at < pool.list.length) return refill(pool.list[pool.at++], o);
     this.order.set(o, ++this.count);
+    if (this.deep && !this.lifting) this.born.push(o);
+    if (pool) { pool.list.push(o); pool.at++; }
+    return o;
+  }
+
+  alloc(o, node) {
+    o = this.keep(o);
     return this.hooks ? this.hooks.alloc(o, node) : o;
   }
 
@@ -96,6 +127,7 @@ export class Evaluator {
     if (!(v instanceof Sym)) return !!v;
     switch (v.k) {
       case "arr": case "obj": case "closure": case "regex": case "args": return true;
+      case "this": case "exc": if (this.deep) return true; break;
       case "un": if (v.op === "!") return !this.truthy(v.a); break;
       case "bin": {
         // the integer test in front of a rewritten arithmetic operation: both sides compute the same
@@ -117,6 +149,14 @@ export class Evaluator {
       if (op === "instanceof") return this.host.instanceOf(a, b);
       try { return BINARY[op](a, b); } catch (e) { throw new GuestThrow(e); }
     }
+    // short cuts for builtins it knows do the same as an ordinary call, only faster
+    if (this.deep && this.lifting && /^[!=]==$/.test(op) && [a, b].some((f) => typeof f === "function" && !this.meta.has(f) && this.host.nameOf(f))) return op === "!==";
+    if (this.deep && NUMERIC.has(op) && (noNumber(a) || noNumber(b))) return this.binary(op, noNumber(a) ? NaN : a, noNumber(b) ? NaN : b);
+    // a yes or no that is counted with has two outcomes: look at each of them
+    if (this.deep && this.lifting && /^([-*^&|]|<<|>>>?)$/.test(op)) {
+      if (yesOrNo(a) && typeof b === "number") return this.binary(op, this.truthy(a), b);
+      if (yesOrNo(b) && typeof a === "number") return this.binary(op, a, this.truthy(b));
+    }
     if (/^[!=]==?$/.test(op)) {
       const eq = this.equal(a, b, op.length === 2);
       if (eq !== null) return op[0] === "!" ? !eq : eq;
@@ -137,7 +177,7 @@ export class Evaluator {
     if (typeof b === "symbol" || (isObj(b) && !this.host.nameOf(b))) return false;
     if (b === null || b === undefined) {
       if (["arr", "obj", "closure", "regex", "args"].includes(a.k)) return false;
-      if (a.k === "this" && loose) return false;
+      if (a.k === "this" && (loose || this.deep)) return false;
     }
     if (a.k === "un" && a.op === "typeof" && a.a instanceof Sym) {
       if (a.a.k === "this") return b === "object";
@@ -171,22 +211,53 @@ export class Evaluator {
       if (o.k === "args" && ((typeof k === "number" && k >= 0) || k === "length")) return sym("member", { obj: o, key: k });
       if (o.k === "arr" && k === "length" && !o.elems.some((x) => x?.k === "spread")) return o.elems.length;
       if (typeof k === "symbol" && !this.host.nameOf(k)) return undefined;
+      if (this.deep && this.hooks.marker(k)) return undefined;
       return this.hooks.emit("member", { obj: o, key: this.value(k) });
     }
     if (o === null || o === undefined) throw new GuestThrow(new TypeError(`Cannot read properties of ${o} (reading '${String(k?.k ?? k)}')`));
+    if (o === this.host.global && this.deep) {
+      if (k === "__proto__") return null;
+      if (k === "hasOwnProperty") return Object.prototype.hasOwnProperty;
+    }
     if (o === this.host.global && this.lifting) return typeof k === "string" && IDENT.test(k) ? this.globalName(k) : this.hooks.emit("member", { obj: sym("glob", { name: "globalThis" }), key: this.value(k) });
-    if (k instanceof Sym) return this.hooks.emit("member", { obj: this.value(o), key: k });
+    if (k instanceof Sym) {
+      let obj;
+      try { obj = this.value(o); } catch (e) { e.blame ??= k; throw e; }
+      return this.hooks.emit("member", { obj, key: k });
+    }
     if (this.hooks?.isCell(o)) return this.hooks.cellGet(o, k);
     if (typeof k !== "symbol") k = typeof k === "number" ? k : String(k);
+    if (this.deep) {
+      if (k === "__proto__") return this.parentOf(o);
+      if (o !== this.host.global && isPlain(o) && !Array.isArray(o)) {
+        let at = o;
+        while (at && at !== this.host.global && !Object.hasOwn(at, k)) at = Object.getPrototypeOf(at);
+        if (at === this.host.global) {
+          const method = !(k in at) && !BLOCKED.has(k) && Object.hasOwn(Object.prototype, k);
+          return k === "constructor" ? this.host.constructorOf(o) : method ? Object.prototype[k] : this.get(at, k);
+        }
+        if (at && Object.getOwnPropertyDescriptor(at, k).value === VAR) return this.hooks.scopeGet(at, k);
+      }
+    }
     if (BLOCKED.has(k)) return undefined;
     if (k === "constructor") return this.host.constructorOf(o);
     if (typeof o === "function" && !this.meta.has(o)) return this.host.functionProperty(o, k);
     this.hooks?.read(o, k);
+    if (this.deep && Array.isArray(o) && typeof o[k] === "symbol") {
+      if (o[k] === VAR) return this.hooks.scopeGet(o, k);
+      this.hooks.needed(o, k);
+    }
     try {
       return o[k];
     } catch (e) {
       throw e instanceof GuestThrow || e instanceof Fork || e instanceof PeError || e instanceof Halt || e instanceof Report ? e : new GuestThrow(e);
     }
+  }
+
+  parentOf(o) {
+    if (!isObj(o)) return undefined;
+    const p = Object.getPrototypeOf(o);
+    return p === this.host.global || (p && this.order.has(p)) ? p : p === Object.prototype ? this.host.global.Object.prototype : null;
   }
 
   globalName(k) {
@@ -203,6 +274,7 @@ export class Evaluator {
     if (o === null || o === undefined) throw new GuestThrow(new TypeError(`Cannot set properties of ${o}`));
     if (o === this.host.global) {
       if (!this.lifting) { if (typeof k === "string" && !BLOCKED.has(k)) o[k] = v; return v; }
+      if (this.deep && this.hooks.flag(k)) return v;
       const val = this.value(v);
       if (typeof k === "string" && IDENT.test(k)) this.hooks.effect({ t: "setGlobal", name: k, val });
       else this.hooks.effect({ t: "setProp", obj: sym("glob", { name: "globalThis" }), key: this.value(k), val });
@@ -211,15 +283,21 @@ export class Evaluator {
     if (!isObj(o)) return v;
     if (this.hooks?.isCell(o)) { this.hooks.cellSet(o, k, v); return v; }
     if (k instanceof Sym) {
-      if (!isPlain(o) || Array.isArray(o)) throw new PeError("the runtime writes to an unknown index");
+      if (!isPlain(o) || Array.isArray(o)) throw Object.assign(new PeError("the runtime writes to an unknown index"), { blame: k });
       if (!o[ENTRIES]) Object.defineProperty(o, ENTRIES, { value: Object.entries(o), enumerable: false });
       o[ENTRIES].push([k, v]);
       return v;
     }
     if (typeof o === "function" && !this.meta.has(o)) return v; // builtins cannot be changed
     if (typeof k !== "symbol") k = typeof k === "number" ? k : String(k);
+    if (this.deep && k === "__proto__" && isPlain(o) && !Array.isArray(o) && (v === null || v === this.host.global || (isPlain(v) && this.order.has(v)))) {
+      this.hooks.write(o, k, v);
+      Object.setPrototypeOf(o, v);
+      return v;
+    }
     if (BLOCKED.has(k)) return v;
-    this.hooks?.write(o, k);
+    if (this.deep && isPlain(o) && this.hooks.scopeSet(o, k, v)) return v;
+    this.hooks?.write(o, k, v);
     try { o[k] = v; } catch (e) { throw new GuestThrow(e); }
     if (o[ENTRIES]) o[ENTRIES].push([k, v]);
     return v;
@@ -229,11 +307,14 @@ export class Evaluator {
   call(f, thisv, args) {
     this.tick();
     if (f instanceof Sym) {
-      const me = thisv === undefined || thisv === null || thisv === this.host.global ? null : this.value(thisv);
+      const me = thisv === undefined || thisv === null || thisv === this.host.global || (this.deep && this.hooks.isScope(thisv)) ? null : this.value(thisv);
       return this.hooks.emit("call", { fn: f, thisv: me, args: args.map((a) => this.argument(a)) });
     }
     if (typeof f !== "function") throw new GuestThrow(new TypeError("not a function"));
-    if (this.meta.has(f)) return f.apply(thisv, args);
+    if (this.meta.has(f)) {
+      if (this.deep && this.lifting && args.some((a) => a instanceof Sym)) return this.hooks.helper(f, args, () => f.apply(thisv, args));
+      return f.apply(thisv, args);
+    }
     return this.host.callNative(f, thisv, args);
   }
 
@@ -241,6 +322,8 @@ export class Evaluator {
 
   callMethod(o, k, args) {
     if (typeof o === "function" || o instanceof Sym) {
+      // a runtime calls its own helpers by name, and what it was handed like this
+      if (this.deep && this.lifting && (k === "call" || k === "apply") && this.meta.has(o) && this.hooks.isProgram(o)) o = this.hooks.closure(o);
       if (k === "call") return this.call(o, args[0], args.slice(1));
       if (k === "apply" && (!(args[1] instanceof Sym) || o instanceof Sym || !this.meta.has(o))) {
         const list = args[1];
@@ -253,7 +336,22 @@ export class Evaluator {
     }
     if (o instanceof Sym) return this.hooks.emit("mcall", { thisv: o, key: this.value(k), args: args.map((a) => this.argument(a)) });
     if (this.lifting) {
+      if (this.deep && o instanceof Map && !(args[0] instanceof Sym)) {
+        if (k === "get" || k === "has") {
+          this.hooks.read(o, args[0]);
+          const v = o[k](args[0]);
+          return v === VAR && k === "get" ? this.hooks.scopeGet(o, args[0]) : v;
+        }
+        if (k === "set") {
+          if (!this.hooks.scopeSet(o, args[0], args[1])) { this.hooks.write(o, args[0], args[1]); o.set(args[0], args[1]); }
+          return o;
+        }
+      }
       const direct = Array.isArray(o) && STRUCTURAL.has(k) && !this.hooks.isCell(o);
+      if (direct && this.deep && k === "push" && args.length && this.hooks.scopeSet(o, o.length, args[0])) {
+        for (const a of args.slice(1)) this.hooks.scopeSet(o, o.length, a);
+        return o.length;
+      }
       if (direct) {
         this.hooks.write(o, k);
         const r = Array.prototype[k].apply(o, args);
@@ -299,10 +397,12 @@ export class Evaluator {
     const scope = new Scope(null, true);
     scope.add("this");
     this.globalScope = scope;
+    scope.strict = isStrict(ast.program);
     this.hoist(ast.program.body, scope);
     const body = this.block(ast.program.body, scope);
     return () => {
       const env = new Env(scope, null);
+      this.top = env;
       env.v[0] = this.host.global;
       return body(env);
     };
@@ -331,7 +431,7 @@ export class Evaluator {
     for (const s of stmts) {
       if (s.type === "FunctionDeclaration") scope.add(s.id.name);
       else if (s.type === "VariableDeclaration" && s.kind !== "var") for (const d of s.declarations) bound(d.id).forEach((n) => scope.add(n));
-      else if (s.type === "ClassDeclaration") throw new PeError("classes in the runtime are not supported");
+      else if (s.type === "ClassDeclaration") scope.add(s.id.name);
     }
   }
 
@@ -412,6 +512,7 @@ export class Evaluator {
     if (self) inner.add(self);
     for (const p of node.params) bound(p).forEach((n) => inner.add(n));
     const isBlock = node.body.type === "BlockStatement";
+    if (node.method || (isBlock && isStrict(node.body))) inner.strict = true;
     if (isBlock) this.hoist(node.body.body, inner);
     const params = node.params.map((p) => (p.type === "RestElement" ? { rest: this.pattern(p.argument, inner) } : { p: this.pattern(p, inner) }));
     let body = null; // compiled on first use: most helpers of a runtime never run
@@ -421,10 +522,9 @@ export class Evaluator {
     const run = (env, thisv, args, f) => {
       I.tick();
       if (!body) compile();
-      const e = new Env(inner, env);
+      const e = I.keep(new Env(inner, env));
       e.fn = f;
-      I.order.set(e, ++I.count);
-      if (!arrow) { e.v[0] = thisv; e.v[1] = args; }
+      if (!arrow) { e.v[0] = thisv === undefined && !inner.strict ? I.host.global : thisv; e.v[1] = args; }
       if (self) e.v[inner.names.get(self)] = f;
       const list = args instanceof Sym ? null : args;
       for (let i = 0; i < params.length; i++) {
@@ -439,11 +539,67 @@ export class Evaluator {
       return v;
     };
     return (env) => {
-      const f = function (...args) { return run(env, this, args, f); };
+      const made = function (...args) { return run(env, this, args, f); };
+      const f = I.keep(made);
+      if (f !== made) return f;
       I.meta.set(f, { node, env, scope, run: (thisv, args) => run(env, thisv, args, f) });
-      I.order.set(f, ++I.count);
       return named(f, node);
     };
+  }
+
+  /** a class without a parent, as the constructor function it amounts to */
+  class(node, outer) {
+    const I = this;
+    // only errors are extended in practice, and what is left of those is their name
+    const parent = node.superClass ? this.expr(node.superClass, outer) : null;
+    const scope = new Scope(outer, false);
+    scope.strict = true;
+    if (node.id) scope.add(node.id.name);
+    const self = node.id && this.variable(node.id.name, scope);
+    const members = [], fields = [];
+    let ctor = null;
+    // field values are worked out for each object, with it as `this`
+    const thunk = (value) => this.fn({ type: "FunctionExpression", id: null, params: [], method: true, body: { type: "BlockStatement", body: [{ type: "ReturnStatement", argument: value }] } }, scope);
+    for (const m of node.body.body) {
+      const key = () => (m.computed ? this.expr(m.key, scope) : constant(memberName(m.key)));
+      if (m.type === "ClassMethod" || m.type === "ClassPrivateMethod") {
+        if (m.kind === "constructor") { ctor = m; continue; }
+        members.push({ key: key(), kind: m.kind, isStatic: m.static, value: this.fn({ ...m, type: "FunctionExpression", id: null, method: true }, scope) });
+      } else if (m.type === "ClassProperty" || m.type === "ClassPrivateProperty") {
+        (m.static ? members : fields).push({ key: key(), kind: "field", isStatic: m.static, value: m.value ? thunk(m.value) : null });
+      } else throw new PeError("unsupported class member " + m.type);
+    }
+    if (parent && ctor) throw new PeError("a class of the runtime extends another");
+    const make = this.fn({ type: "FunctionExpression", id: null, givenName: node.id?.name, method: true, params: ctor?.params ?? [], body: ctor?.body ?? { type: "BlockStatement", body: [] } }, scope);
+    return (outerEnv) => {
+      const env = I.keep(new Env(scope, outerEnv));
+      const f = make(env);
+      const up = parent?.(env);
+      if (up !== undefined && isObj(up.prototype)) Object.setPrototypeOf(f.prototype, up.prototype);
+      if (fields.length) {
+        const meta = I.meta.get(f), { run } = meta;
+        const own = fields.map((x) => [x.key(env), x.value?.(env)]);
+        const init = function (...args) {
+          for (const [k, v] of own) I.set(this, k, v && I.meta.get(v).run(this, []));
+          return run(this, args);
+        };
+        I.meta.set(init, meta);
+        I.order.set(init, ++I.count);
+        return finish(env, init, f);
+      }
+      return finish(env, f, f);
+    };
+    function finish(env, c, f) {
+      Object.defineProperty(c, "name", { value: f.name, configurable: true });
+      self?.set(env, c);
+      I.order.set(c.prototype, ++I.count);
+      for (const x of members) {
+        const at = x.isStatic ? c : c.prototype, k = x.key(env), v = x.value?.(env);
+        if (x.kind === "field") I.set(at, k, v && I.meta.get(v).run(c, []));
+        else Object.defineProperty(at, k, x.kind === "method" ? { value: v, writable: true, configurable: true } : { [x.kind]: v, configurable: true });
+      }
+      return c;
+    }
   }
 
   /** run statements that already have their scope */
@@ -459,7 +615,7 @@ export class Evaluator {
       }
       return undefined;
     };
-    const at = kept.findIndex((s) => this.ancestorNodes?.has(s) || s === this.haltLoop);
+    const at = kept.findIndex((s) => this.ancestorNodes?.has(s) || this.haltLoops.has(s));
     return {
       run: (env) => { for (const [v, make] of hoisted) v.set(env, make(env)); return from(env, 0); },
       after: at < 0 ? null : (env) => from(env, at + 1),
@@ -467,12 +623,12 @@ export class Evaluator {
   }
 
   block(stmts, scope, node = null) {
-    const own = node && stmts.some((s) => s.type === "FunctionDeclaration" || (s.type === "VariableDeclaration" && s.kind !== "var"));
+    const own = node && stmts.some((s) => s.type === "FunctionDeclaration" || s.type === "ClassDeclaration" || (s.type === "VariableDeclaration" && s.kind !== "var"));
     if (own) { const s = new Scope(scope, false); this.lexical(stmts, s); scope = s; }
     const seq = this.sequence(stmts, scope);
     if (seq.after) this.ancestors.set(node ?? stmts, { scope, after: (env, c) => (c === undefined ? seq.after(env) : c) });
     if (!own) return seq.run;
-    return (env) => { const e = new Env(scope, env); this.order.set(e, ++this.count); return seq.run(e); };
+    return (env) => { return seq.run(this.keep(new Env(scope, env))); };
   }
 
   stmt(node, scope, labels = []) {
@@ -490,6 +646,7 @@ export class Evaluator {
         return (env) => { for (const [p, i] of ds) p(env, i ? i(env) : undefined); };
       }
       case "BlockStatement": return this.block(node.body, scope, node);
+      case "ClassDeclaration": { const v = this.variable(node.id.name, scope), c = this.class(node, scope); return (env) => { v.set(env, c(env)); }; }
       case "ReturnStatement": { const e = node.argument ? this.expr(node.argument, scope) : null; return (env) => new Ret(e ? e(env) : undefined); }
       case "ThrowStatement": {
         const e = this.expr(node.argument, scope);
@@ -525,7 +682,7 @@ export class Evaluator {
           const s = new Scope(scope, false);
           this.lexical([node.init], s);
           const run = this.loop(node, s, node.init, node.test, node.update, node.body, labels);
-          return (env) => { const e = new Env(s, env); I.order.set(e, ++I.count); return run(e); };
+          return (env) => { return run(I.keep(new Env(s, env))); };
         }
         return this.loop(node, scope, node.init, node.test, node.update, node.body, labels);
       }
@@ -564,7 +721,7 @@ export class Evaluator {
           for (const x of list) {
             I.tick();
             let e = env;
-            if (s !== scope) { e = new Env(s, env); I.order.set(e, ++I.count); }
+            if (s !== scope) e = I.keep(new Env(s, env));
             left(e, x);
             const r = b(e);
             if (r === BREAK) return;
@@ -596,7 +753,7 @@ export class Evaluator {
     return (parent) => {
       const v = d(parent);
       let env = parent;
-      if (own) { env = new Env(scope, parent); I.order.set(env, ++I.count); }
+      if (own) env = I.keep(new Env(scope, parent));
       let i = -1;
       if (table && !(v instanceof Sym)) i = table.get(v) ?? -1;
       else for (let j = 0; j < cases.length; j++) if (cases[j].test && I.truthy(I.binary("===", v, cases[j].test(env)))) { i = j; break; }
@@ -620,8 +777,7 @@ export class Evaluator {
       const p = node.handler.param ? this.pattern(node.handler.param, s) : null;
       const body = this.block(node.handler.body.body, s, node.handler.body);
       h = (env, value) => {
-        const e = new Env(s, env);
-        I.order.set(e, ++I.count);
+        const e = I.keep(new Env(s, env));
         p?.(e, value);
         return body(e);
       };
@@ -645,7 +801,7 @@ export class Evaluator {
           r = b(env);
         } catch (e) {
           const g = real(e);
-          if (I.lifting && node === I.guard && g.value instanceof Error) throw new Report(g.value);
+          if (I.lifting && I.guards?.has(node) && g.value instanceof Error) throw new Report(g.value);
           if (!h) throw g;
           r = h(env, g.value);
         }
@@ -674,15 +830,16 @@ export class Evaluator {
       for (;; first = false) {
         I.tick();
         if (!first && u) u(env);
-        if (node === I.haltLoop) { const r = I.reached(env); if (r !== undefined) return r; }
+        if (I.haltLoops.has(node)) { const r = I.reached(env); if (r !== undefined) return r; }
         if (t && !go(t(env))) return;
         const r = b(env);
         if (r === BREAK) return;
         if (!again(r)) return r;
       }
     };
-    if (node === this.haltLoop) {
-      this.loopParts = {
+    if (this.haltLoops.has(node)) {
+      this.loopParts.set(scope, {
+        node,
         scope,
         /** one iteration from the loop head; Halt means the head was reached again */
         iterate: (env) => {
@@ -693,7 +850,7 @@ export class Evaluator {
           if (u) u(env);
           throw new Halt(env);
         },
-      };
+      });
     } else if (this.ancestorNodes?.has(node)) {
       this.ancestors.set(node, { scope, after: (env, c) => (c === BREAK ? undefined : again(c) ? run(env, false) : c) });
     }
@@ -704,7 +861,7 @@ export class Evaluator {
   reached(env) { throw new Halt(env); }
 
   key(node, scope) {
-    if (!node.computed) { const name = node.property.name; return () => name; }
+    if (!node.computed) { const name = memberName(node.property); return () => name; }
     return this.expr(node.property, scope);
   }
 
@@ -740,6 +897,7 @@ export class Evaluator {
       case "MetaProperty": return () => undefined;
       case "ParenthesizedExpression": return this.expr(node.expression, scope);
       case "FunctionExpression": case "ArrowFunctionExpression": return this.fn(node, scope);
+      case "ClassExpression": return this.class(node, scope);
       case "SequenceExpression": { const es = node.expressions.map((e) => this.expr(e, scope)); return (env) => { let r; for (const e of es) r = e(env); return r; }; }
       case "ArrayExpression": {
         const es = this.list(node.elements, scope);
@@ -826,7 +984,10 @@ export class Evaluator {
       }
       case "NewExpression": {
         const c = this.expr(node.callee, scope), args = this.list(node.arguments, scope);
-        return (env) => { const f = c(env); return I.construct(f, args(env)); };
+        return (env) => {
+          const f = c(env), o = I.construct(f, args(env));
+          return I.deep && o instanceof Map ? I.hooks.alloc(o, node) : o;
+        };
       }
       case "AwaitExpression": {
         const a = this.expr(node.argument, scope);
@@ -936,13 +1097,16 @@ export class Evaluator {
         const obj = o(env), key = k(env);
         if (obj instanceof Sym || key instanceof Sym) return I.hooks.emit("delete", { obj: I.value(obj), key: I.value(key) });
         if (!isPlain(obj)) return true;
+        if (I.deep && obj[key] === VAR) return true; // it is declared anew right after that
         I.hooks?.write(obj, key);
         return delete obj[key];
       };
     }
     if (op === "typeof" && node.argument.type === "Identifier") {
       const v = this.variable(node.argument.name, scope);
-      return (env) => { if (!v.has()) return "undefined"; const x = v.get(env); return x instanceof Sym ? sym("un", { op, a: x }) : typeof x; };
+      // while it starts, a runtime puts what there is of these within reach: whatever it does not list, it looks up itself
+      const optional = I.deep && MODULE_NAMES.has(node.argument.name);
+      return (env) => { if (!v.has() || (optional && I.lifting && I.hooks.starting() && v.get(env)?.k === "glob")) return "undefined"; const x = v.get(env); return !(x instanceof Sym) ? typeof x : I.deep && x.k === "this" ? "object" : sym("un", { op, a: x }); };
     }
     const a = this.expr(node.argument, scope), f = UNARY[op];
     return (env) => {
@@ -950,6 +1114,8 @@ export class Evaluator {
       if (v instanceof Sym) {
         if (op === "typeof" && ["arr", "obj", "regex", "args"].includes(v.k)) return "object";
         if (op === "typeof" && v.k === "closure") return "function";
+        if (I.deep && op === "typeof" && v.k === "this") return "object";
+        if (I.deep && /^[-+~]$/.test(op) && noNumber(v)) return f(NaN);
         return sym("un", { op, a: v });
       }
       try { return f(v); } catch (e) { throw new GuestThrow(e); }
@@ -958,6 +1124,19 @@ export class Evaluator {
 
   assignment(node, scope) {
     const I = this;
+    if (node.feedsItself) {
+      node.feedsItself = false;
+      const run = this.assignment(node, scope), r = this.lookup(node.left.name, scope);
+      node.feedsItself = true;
+      if (!r) return run;
+      return (env) => {
+        if (!I.lifting) return run(env);
+        let at = env;
+        for (let d = 0; d < r.depth; d++) at = at.p;
+        const before = I.hooks.mute(at, r.i);
+        try { return run(env); } finally { I.hooks.mute(before?.env, before?.i); }
+      };
+    }
     const rhs = this.expr(node.right, scope);
     if (node.operator === "=") {
       if (node.left.type === "Identifier") {
@@ -999,6 +1178,30 @@ export class Evaluator {
     };
   }
 }
+
+/** stands in a scope object for a value that is kept in a variable of the program */
+export const VAR = Symbol("variable");
+
+/** make `old` hold what `made` does */
+function refill(old, made) {
+  if (old instanceof Env) { old.v = made.v; old.p = made.p; }
+  else if (Array.isArray(old)) { if (!Array.isArray(made)) throw new PeError("a step did not repeat"); old.length = 0; for (let i = 0; i < made.length; i++) old[i] = made[i]; }
+  else if (old instanceof Map) { const all = [...made]; old.clear(); for (const [k, v] of all) old.set(k, v); }
+  else if (isPlain(old)) {
+    for (const k of Object.keys(old)) delete old[k];
+    Object.defineProperties(old, Object.getOwnPropertyDescriptors(made));
+    Object.setPrototypeOf(old, Object.getPrototypeOf(made));
+  }
+  return old;
+}
+
+const constant = (v) => () => v;
+const memberName = (n) => (n.type === "PrivateName" ? "#" + n.id.name : n.type === "Identifier" ? n.name : String(n.value));
+const isStrict = (body) => !!body.directives?.some((d) => d.value.value === "use strict");
+
+const NUMERIC = new Set(["&", "|", "^", "<<", ">>", ">>>", "*", "/", "-", "%", "**"]);
+/** `this` of a function is an object, which is no number whatever is added to it */
+const noNumber = (v) => v instanceof Sym && (v.k === "this" || (v.k === "bin" && v.op === "+" && (noNumber(v.a) || noNumber(v.b))));
 
 const SHORT = Symbol("short circuit");
 

@@ -188,9 +188,9 @@ const isNumberTest = (n) => n.type === "BinaryExpression" && /^===?$/.test(n.ope
  * The numbers an expression can be, as [low, high]. NaN is not covered, which
  * is fine for `===`. Null when it may be something other than a number.
  */
-function rangeOf(n, scope, numbers = [], depth = 0) {
-  if (!n || depth > 30) return null;
-  const go = (x, more = numbers) => rangeOf(x, scope, more, depth + 1);
+function rangeOf(n, scope, numbers = [], open = [], work = { left: 2000 }) {
+  if (!n || --work.left < 0) return null;
+  const go = (x, more = numbers) => rangeOf(x, scope, more, open, work);
   switch (n.type) {
     case "NumericLiteral": return [n.value, n.value];
     case "ParenthesizedExpression": return go(n.expression);
@@ -204,10 +204,12 @@ function rangeOf(n, scope, numbers = [], depth = 0) {
       const b = scope.getBinding(n.name);
       if (numbers.includes(b ?? n.name)) return [-Infinity, Infinity];
       if (!b?.path.isVariableDeclarator() || b.path.node.id.type !== "Identifier") return null;
-      let out = b.path.node.init ? rangeOf(b.path.node.init, b.path.scope, [], depth + 1) : undefined;
+      if (open.includes(b)) return null; // it goes on from what it was
+      const inside = [...open, b];
+      let out = b.path.node.init ? rangeOf(b.path.node.init, b.path.scope, [], inside, work) : undefined;
       for (const w of b.constantViolations) {
         if (!w.isAssignmentExpression({ operator: "=" })) return null;
-        const r = rangeOf(w.node.right, w.scope, [], depth + 1);
+        const r = rangeOf(w.node.right, w.scope, [], inside, work);
         out = out === undefined ? r : join(out, r);
       }
       return out ?? null;
@@ -230,6 +232,11 @@ function rangeOf(n, scope, numbers = [], depth = 0) {
       if ("&|^".includes(op)) {
         const flat = a && b && a[0] >= 0 && b[0] >= 0 && a[1] < 2 ** 31 && b[1] < 2 ** 31;
         if (flat) return [0, op === "&" ? Math.min(a[1], b[1]) : 2 ** Math.ceil(Math.log2(Math.max(a[1], b[1]) + 1)) - 1];
+        // `(anything & 254) | 168` has the bits of 168 and cannot be negative
+        if (op === "|") {
+          const fixed = [a, b].find((r) => r && r[0] === r[1] && r[0] < 0);
+          if (fixed) return [-(2 ** 31), -1];
+        }
         const mask = op === "&" && [a, b].find((r) => r && r[0] === r[1] && r[0] >= 0 && r[0] < 2 ** 31);
         return mask ? [0, mask[1]] : [-(2 ** 31), 2 ** 31 - 1];
       }
@@ -255,10 +262,11 @@ export function removeImpossibleTests(ast, { evidence }) {
     BinaryExpression(p) {
       if (!/^[!=]==?$/.test(p.node.operator)) return;
       const { left, right } = p.node;
-      const [known, other] = right.type === "NumericLiteral" ? [right, left] : left.type === "NumericLiteral" ? [left, right] : [null, null];
-      if (!known || isLiteralNode(other)) return;
+      const number = (n) => n.type === "NumericLiteral" ? n.value : n.type === "UnaryExpression" && n.operator === "-" && n.argument.type === "NumericLiteral" ? -n.argument.value : null;
+      const [value, other] = number(right) !== null ? [number(right), left] : [number(left), right];
+      if (value === null || isLiteralNode(other)) return;
       const r = rangeOf(other, p.scope);
-      if (!r || (known.value >= r[0] && known.value <= r[1])) return;
+      if (!r || (value >= r[0] && value <= r[1])) return;
       // `undefined == 5` is false as well, so a variable read too early does no harm
       p.replaceWith(t.booleanLiteral(p.node.operator[0] === "!"));
       count++;

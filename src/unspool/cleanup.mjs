@@ -161,6 +161,96 @@ const STATEMENTS = /^(VariableDeclaration|ExpressionStatement|IfStatement|WhileS
  * Drops statements that only calculate things for each other: ones without a
  * visible effect, whose variables are used by nothing that stays.
  */
+/**
+ * An expression that can be left out when its value is not used: it is built
+ * from fresh values and builtins without a side effect.
+ */
+function idleExpression(n, scope, depth = 0) {
+  if (!n || depth > 40) return false;
+  const go = (x) => idleExpression(x, scope, depth + 1);
+  const global = (x, names) => t.isIdentifier(x) && names.test(x.name) && !scope.getBinding(x.name);
+  if (isLiteralNode(n) || t.isRegExpLiteral(n)) return true;
+  switch (n.type) {
+    case "Identifier": return !!scope.getBinding(n.name) || n.name === "undefined";
+    case "UnaryExpression": return n.operator !== "delete" && (n.operator === "typeof" && t.isIdentifier(n.argument) ? true : go(n.argument));
+    case "BinaryExpression": return !/^(in|instanceof)$/.test(n.operator) && [n.left, n.right].every((x) => go(x) && !t.isIdentifier(x));
+    case "LogicalExpression": return go(n.left) && (go(n.right) || (t.isBinaryExpression(n.left) && settled(n.right)));
+    case "ConditionalExpression": return go(n.test) && go(n.consequent) && go(n.alternate);
+    case "ArrayExpression": return n.elements.every((e) => e && go(e));
+    case "ObjectExpression": return n.properties.every((p) => t.isObjectProperty(p) && !p.computed && go(p.value));
+    case "CallExpression": {
+      const { callee: c, arguments: args } = n;
+      if (!t.isMemberExpression(c) || settled(n)) return settled(n);
+      const key = keyOf(c);
+      if (global(c.object, /^(Math|Date|performance|Number)$/) && args.every(go)) return !global(c.object, /^(Date|performance)$/) || key === "now";
+      if (global(c.object, /^Object$/) && /^(freeze|keys|seal|create)$/.test(key)) return args.length === 1 && fresh(args[0]) && go(args[0]);
+      if (t.isRegExpLiteral(c.object) && key === "test") return args.every(isLiteralNode);
+      return fresh(c.object) && t.isArrayExpression(c.object) && go(c.object) && /^(reverse|join|slice|concat|indexOf|sort)$/.test(key) && args.every(isLiteralNode);
+    }
+    default: return false;
+  }
+  function fresh(x) { return t.isArrayExpression(x) || t.isObjectExpression(x); }
+  // `Promise.resolve(5).then(function (x) { return x; })`
+  function settled(x) {
+    if (!t.isCallExpression(x) || !t.isMemberExpression(x.callee)) return false;
+    const key = keyOf(x.callee);
+    if (global(x.callee.object, /^Promise$/)) return key === "resolve" && x.arguments.every(isLiteralNode);
+    const f = x.arguments[0];
+    if (key !== "then" || x.arguments.length !== 1 || !t.isFunction(f) || !settled(x.callee.object)) return false;
+    const r = t.isBlockStatement(f.body) ? (f.body.body.length === 1 && t.isReturnStatement(f.body.body[0]) ? f.body.body[0].argument : null) : f.body;
+    return !!r && (isLiteralNode(r) || (t.isIdentifier(r) && t.isIdentifier(f.params[0], { name: r.name })));
+  }
+}
+
+/** a declared function that only returns a constant */
+function returnsConstant(n, scope) {
+  if (!t.isCallExpression(n) || !t.isIdentifier(n.callee) || !n.arguments.every(isLiteralNode)) return false;
+  const b = scope.getBinding(n.callee.name);
+  const f = b?.path.isFunctionDeclaration() ? b.path.node : b?.path.isVariableDeclarator() ? b.path.node.init : null;
+  return t.isFunction(f) && !f.async && !f.generator && !b.constantViolations.length && !f.params.length && t.isBlockStatement(f.body) && f.body.body.length === 1 && t.isReturnStatement(f.body.body[0]) && isLiteralNode(f.body.body[0].argument);
+}
+
+/** statements and variables that nothing depends on and that nobody would notice */
+export function removeIdleStatements(ast, { evidence }) {
+  if (!evidence) return null;
+  let removed = 0;
+  for (let changed = true; changed; ) {
+    changed = false;
+    programPath(ast, true).traverse({
+      ExpressionStatement(p) {
+        if (!Array.isArray(p.container)) return;
+        const e = p.node.expression;
+        const inner = t.isUnaryExpression(e, { operator: "void" }) ? e.argument : e;
+        if (t.isStringLiteral(e) || !(idleExpression(e, p.scope) || returnsConstant(inner, p.scope))) return;
+        p.remove();
+        removed++;
+        changed = true;
+      },
+      VariableDeclarator(p) {
+        if (!t.isIdentifier(p.node.id) || !p.node.init || !p.parentPath.parentPath.isStatement() && !p.parentPath.parentPath.isProgram()) return;
+        if (p.parentPath.parentPath.isLoop()) return;
+        const b = p.scope.getBinding(p.node.id.name);
+        // a global of a script could be another script's
+        if (!b || b.path !== p || b.referencePaths.length || (b.scope.path.isProgram() && !isLiteralNode(p.node.init) && !idleExpression(p.node.init, p.scope)) || !idleExpression(p.node.init, p.scope)) return;
+        if (b.scope.path.isProgram() && looksChosen(b.identifier.name)) return;
+        if (!b.constantViolations.every((w) => w.isAssignmentExpression() && w.parentPath.isExpressionStatement() && Array.isArray(w.parentPath.container) && t.isIdentifier(w.node.left) && idleExpression(w.node.right, w.scope))) return;
+        for (const w of b.constantViolations) w.parentPath.remove();
+        p.remove();
+        removed++;
+        changed = true;
+      },
+      TryStatement(p) {
+        if (p.node.block.body.length || p.node.finalizer?.body.length || !Array.isArray(p.container)) return;
+        p.remove();
+        removed++;
+        changed = true;
+      },
+    });
+  }
+  return removed ? { title: "Remove idle statements", why: `${removed} statement(s) whose value nobody uses and that have no effect` } : null;
+}
+const looksChosen = (name) => /^[A-Za-z][a-z]+([A-Z][a-z]+)*$/.test(name);
+
 export function removeUnusedCalculations(ast, { evidence, isMachineName }) {
   if (!evidence) return null;
   const root = programPath(ast, true);

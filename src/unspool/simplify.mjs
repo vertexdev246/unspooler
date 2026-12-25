@@ -369,6 +369,58 @@ function sequenceOrder(loopPath, d) {
   return d.breaksAfter ? { stmts: out, bindings: [orderB, indexB] } : null;
 }
 
+/**
+ * `for (i = 0; i < order.length; i++) switch (order[i]) { … }`: walk the list
+ * the way the loop does and put the cases down in that order.
+ */
+function walkedList(loopPath, d) {
+  const loop = loopPath.node;
+  const disc = d.sw.discriminant;
+  if (d.breaksAfter || !t.isMemberExpression(disc, { computed: true }) || !t.isIdentifier(disc.object)) return null;
+  const steps = (n) => t.isUpdateExpression(n, { operator: "++" }) && t.isIdentifier(n.argument) ? n.argument.name : null;
+  const inside = steps(disc.property);
+  const name = inside ?? (t.isIdentifier(disc.property) ? disc.property.name : null);
+  if (!name || (inside ? disc.property.prefix || loop.update : steps(loop.update) !== name)) return null;
+  const { scope } = loopPath.get("body");
+  const list = scope.getBinding(disc.object.name), index = scope.getBinding(name);
+  const values = list?.path.isVariableDeclarator() && !list.constantViolations.length ? list.path.node.init : null;
+  if (!t.isArrayExpression(values) || !values.elements.length || !values.elements.every((e) => t.isStringLiteral(e) || t.isNumericLiteral(e))) return null;
+  if (!index?.path.isVariableDeclarator() || index.path.node.init?.value !== 0 || index.constantViolations.length !== 1) return null;
+  const { test } = loop;
+  const measured = t.isBinaryExpression(test, { operator: "<" }) && t.isIdentifier(test.left, { name }) && t.isMemberExpression(test.right) && t.isIdentifier(test.right.object, { name: disc.object.name }) && (test.right.property.name ?? test.right.property.value) === "length";
+  // the list and the index are there for this loop only
+  if (!measured || list.referencePaths.length !== 2 || index.referencePaths.length !== 2 + (inside ? 0 : 1)) return null;
+  if (loop.init ? index.path.parent !== loop.init : index.path.parentPath.container !== loopPath.container) return null;
+  if (loop.init && loop.init.declarations.length !== 1) return null;
+  const cases = new Map();
+  let fallback = null;
+  for (const c of d.sw.cases) {
+    if (!c.test) fallback = c.consequent;
+    else if (!(t.isStringLiteral(c.test) || t.isNumericLiteral(c.test)) || cases.has(c.test.value)) return null;
+    else cases.set(c.test.value, c.consequent);
+  }
+  const out = [];
+  const used = new Set();
+  for (const { value } of values.elements) {
+    let stmts = cases.has(value) ? cases.get(value) : fallback;
+    if (!stmts) continue;
+    if (used.has(stmts)) return null;
+    used.add(stmts);
+    let last = stmts[stmts.length - 1];
+    if (t.isBlockStatement(last) && stmts.length === 1) last = last.body[last.body.length - 1];
+    if (last && !t.isBreakStatement(last) && !t.isContinueStatement(last) && !t.isReturnStatement(last) && !t.isThrowStatement(last) && stmts !== d.sw.cases[d.sw.cases.length - 1].consequent) return null;
+    const leaves = (n) => (t.isBreakStatement(n) || t.isContinueStatement(n)) && !n.label;
+    if (stmts.length && leaves(stmts[stmts.length - 1])) stmts = stmts.slice(0, -1);
+    if (stmts.length === 1 && t.isBlockStatement(stmts[0])) {
+      const inner = stmts[0].body.length && leaves(stmts[0].body[stmts[0].body.length - 1]) ? stmts[0].body.slice(0, -1) : stmts[0].body;
+      stmts = lexical(inner) ? [t.blockStatement(inner)] : inner;
+    } else if (lexical(stmts)) return null; // declared for the whole switch
+    out.push(...stmts);
+    if (t.isReturnStatement(last) || t.isThrowStatement(last)) break;
+  }
+  return { stmts: out, bindings: loop.init ? [list] : [list, index] };
+}
+
 /** `while (s !== END) switch (s) { case 3: ...; s = 7; break; }` with literal transitions */
 function stateMachine(loopPath, d) {
   const loop = loopPath.node;
@@ -421,7 +473,7 @@ export function unflattenSwitches(ast) {
       exit(p) {
         const d = dispatcher(p.node);
         if (!d || !(p.parentPath.isBlockStatement() || p.parentPath.isProgram())) return;
-        const r = sequenceOrder(p, d) || stateMachine(p, d);
+        const r = sequenceOrder(p, d) || stateMachine(p, d) || walkedList(p, d);
         if (!r || escapes(r.stmts)) return;
         if (r.stmts.length) p.replaceWithMultiple(r.stmts);
         else p.remove();

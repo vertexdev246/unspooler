@@ -4,15 +4,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { devirtualizeStackVm } from "../../src/pe/index.mjs";
+import { devirtualizeStackVm, devirtualizeDeep } from "../../src/pe/index.mjs";
 import { unspool } from "../../src/unspool/engine.mjs";
 import { build } from "./build.mjs";
 import { PROGRAMS } from "./programs.mjs";
 
 /** only ever given files from this directory, and what became of them */
-function output(code) {
+function output(code, browser = false) {
   const lines = [];
   const context = { console: { log: (...a) => lines.push(a.map(String).join(" ")) }, atob, btoa, TextDecoder, TextEncoder, setTimeout: () => 0, setInterval: () => 0, clearTimeout() {}, clearInterval() {} };
+  if (browser) context.window = context.global = context.self = context, context.process = {};
   vm.runInNewContext(code, context, { timeout: 5000 });
   return lines.join("\n");
 }
@@ -61,4 +62,22 @@ test("ordinary code is left alone", async () => {
   const r = await unspool(source);
   assert.ok(!r.steps.some((s) => /bytecode|wrapper/i.test(s.title)), r.steps.map((s) => s.title).join());
   assert.equal(output(r.code), output(source));
+});
+
+// interpreters that call themselves
+for (const name of ["cy-jsvmp", "vmx", "twisted", "faceless-jsvmp", "obfuscatejs-low", "obfuscatejs-paranoid", "tsvmp"]) {
+  test(`nested interpreter: ${name}`, () => {
+    const code = fs.readFileSync(new URL(`../../web/samples/${name}.js`, import.meta.url), "utf8");
+    const r = devirtualizeDeep(code);
+    assert.ok(r.stats.ok, r.notes.join());
+    assert.ok(output(code, true));
+    assert.equal(output(r.code, true), output(code, true));
+    assert.ok(r.code.length < code.length / 3, `${r.code.length} characters`);
+  });
+}
+
+test("ordinary code is no nested interpreter", () => {
+  const r = devirtualizeDeep(source);
+  assert.equal(output(r.stats.ok ? r.code : source), output(source));
+  for (const program of Object.values(PROGRAMS)) assert.ok(!devirtualizeDeep(program).stats.ok);
 });
