@@ -28,7 +28,7 @@ export function makeHost(I) {
   const global = Object.create(null);
   const value = (v) => I.value(v);
   const isObj = (v) => v !== null && (typeof v === "object" || typeof v === "function");
-  const alloc = (o) => (I.order.set(o, ++I.count), o);
+  const alloc = (o) => I.keep(o);
 
   const name = (v, e) => { if (!names.has(v)) names.set(v, e); };
   const member = (o, k) => sym("member", { obj: o, key: k });
@@ -91,7 +91,7 @@ export function makeHost(I) {
     const p = Object.getPrototypeOf(o);
     if (typeof o === "function" && I.meta.has(o)) return global.Function.prototype;
     if (p === null) return null;
-    return protos.get(p) ?? (I.order.has(p) ? p : null);
+    return protos.get(p) ?? (I.order.has(p) || (I.deep && p === global) ? p : null);
   };
   const defineProperty = (o, k, d) => {
     if (o instanceof Sym) {
@@ -101,13 +101,21 @@ export function makeHost(I) {
       else emit(["Object", "defineProperty"], [o, k, d]);
       return o;
     }
+    // how a runtime declares the variables of a script
+    if (o === global && I.deep && I.lifting && typeof k === "string" && isPlain(d) && !d.get && !d.set && I.hooks.declare(k)) {
+      if (d.value !== undefined) I.set(o, k, d.value);
+      return o;
+    }
     if (!own(o)) return o;
     if (I.hooks?.isCell(o) || k instanceof Sym) { I.set(o, k, d.value); return o; }
     if (["constructor", "__proto__"].includes(k)) return o;
+    // `let` before its declaration was run: nobody may look at the variable yet
+    if ((d.get || d.set) && I.deep && I.lifting && I.hooks.pending(o, k)) return o;
     I.hooks?.write(o, k);
     const plain = {};
     for (const x of ["value", "get", "set", "writable", "enumerable", "configurable"]) if (x in d) plain[x] = d[x];
     if (typeof o === "function" && (k === "name" || k === "length")) plain.writable = true;
+    if (I.deep) plain.configurable = true; // steps are made again from the start
     try { Object.defineProperty(o, k, plain); } catch (e) { throw new GuestThrow(e); }
     return o;
   };
@@ -124,7 +132,7 @@ export function makeHost(I) {
       return I.alloc(Object.create(known), "create");
     }),
     getPrototypeOf: lazy((o) => (o instanceof Sym ? emit(["Object", "getPrototypeOf"], [o]) : isObj(o) ? proto(o) : null)),
-    setPrototypeOf: lazy((o, p) => { if (isPlain(o) && p === null) Object.setPrototypeOf(o, null); return o; }),
+    setPrototypeOf: lazy((o, p) => { if (isPlain(o) && p === null) Object.setPrototypeOf(o, null); else if (I.deep) I.set(o, "__proto__", p); return o; }),
     defineProperty: lazy(defineProperty),
     defineProperties: lazy((o, ds) => { for (const [k, d] of Object.entries(ds)) defineProperty(o, k, d); return o; }),
     getOwnPropertyDescriptor: lazy((o, k) => {
@@ -181,8 +189,13 @@ export function makeHost(I) {
   });
 
   // ------------------------------------------------------------- constructors
-  const convert = (n, f) => lazy((x, ...rest) => (x instanceof Sym ? I.hooks.emit("call", { fn: glob(n), thisv: null, args: [x, ...rest.map(value)] }) : f(x, ...rest)));
-  const text = (x) => (typeof x === "function" ? "function () { [native code] }" : String(x));
+  const convert = (n, f) => lazy((x, ...rest) => (x instanceof Sym && n === "String" && I.deep ? sym("bin", { op: "+", a: "", b: x }) : x instanceof Sym ? I.hooks.emit("call", { fn: glob(n), thisv: null, args: [x, ...rest.map(value)] }) : f(x, ...rest)));
+  const text = (x) => (typeof x === "function" ? sourceOf(x) : String(x));
+  // some runtimes derive their keys from their own text
+  function sourceOf(f) {
+    const node = I.source !== null && I.meta.get(f)?.node;
+    return node && node.end ? I.source.slice(node.start, node.end) : "function () { [native code] }";
+  }
   const wrapper = (n, f, props, C) => { const g = ctor(n, (x) => f(x), props, convert(n, f), C); special.add(g); return g; };
   wrapper("String", (...a) => (a.length && a[0] !== undefined ? text(a[0]) : a.length ? "undefined" : ""), { fromCharCode: String.fromCharCode, fromCodePoint: String.fromCodePoint, raw: String.raw }, String);
   wrapper("Number", Number, pass(Number, ["MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "MAX_VALUE", "MIN_VALUE", "EPSILON", "isInteger", "isNaN", "isFinite", "isSafeInteger", "parseInt", "parseFloat"]), Number);
@@ -227,8 +240,11 @@ export function makeHost(I) {
   });
   global.Infinity = Infinity;
   global.NaN = NaN;
+  global.undefined = undefined;
   names.set(global, glob("globalThis"));
   global.globalThis = global;
+  // what this program expects of the machine it runs on, found out by trying
+  for (const n of I.machine) global[n] = /^(window|self|global|frames)$/.test(n) ? global : n.startsWith("__") ? "/" : n === "require" ? plainFn(n, () => { throw new PeError("the runtime loads a module"); }) : n === "process" ? { env: {}, argv: [], versions: { node: "20.0.0" } } : {};
 
   // the methods every function has
   const F = Function.prototype;
@@ -278,8 +294,9 @@ export function makeHost(I) {
       if (f === F.call) return I.call(thisv, args[0], args.slice(1));
       if (f === F.apply) return I.callMethod(thisv, "apply", args);
       if (f === F.bind) return bind(thisv, args[0], args.slice(1));
-      if (f === F.toString) return "function () { [native code] }";
+      if (f === F.toString) return sourceOf(thisv);
       if (f === Object.prototype.hasOwnProperty) {
+        if (I.deep && I.lifting && (thisv instanceof Sym || thisv === global) && I.hooks.marker(args[0])) return false;
         if (thisv === global) return I.lifting || args[0] in global;
         if (I.hooks?.isCell(thisv)) return I.hooks.cellHas(thisv, args[0], false);
       }
@@ -289,7 +306,10 @@ export function makeHost(I) {
       // a copy of the arguments, which nothing changes afterwards
       if (thisv instanceof Sym && thisv.k === "args" && f === Array.prototype.slice && !args[0] && args.length < 2) return thisv;
       const collection = thisv instanceof Map || thisv instanceof WeakMap || thisv instanceof Set || thisv instanceof WeakSet;
-      if (collection && args[0] instanceof Sym) return f.name === "has" ? false : f.name === "get" ? undefined : thisv;
+      const mine = () => I.deep && I.lifting && thisv instanceof WeakMap && typeof args[0] === "function" && I.meta.has(args[0]) && I.hooks.isProgram(args[0]);
+      // a runtime that knows its own functions again may take a short cut into
+      // them; for the program that is a call like any other
+      if (collection && (args[0] instanceof Sym || (/^(get|has)$/.test(f.name) && mine()))) return f.name === "has" ? false : f.name === "get" ? undefined : thisv;
       if (!special.has(f) && !collection && (thisv instanceof Sym || args.some((a) => a instanceof Sym || (Array.isArray(a) && a.some((x) => x instanceof Sym))))) {
         const known = names.get(f);
         if (!known) throw new PeError("an unnamed builtin is given a program value");

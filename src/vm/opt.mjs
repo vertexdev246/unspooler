@@ -613,10 +613,11 @@ export function inlineExpressions(fns) {
       const invalidate = (s) => {
         // anything that must stay before `s` is emitted now
         let n = 0;
+        const read = new Set(STMT_FIELDS.flatMap((f) => (s[f] !== undefined ? varsIn(s[f]) : [])));
         for (let i = 0; i < pending.length; i++) {
           const p = pending[i];
           const clobbered = s.t === "set" && p.deps.has(s.dst);
-          if (clobbered || (!p.movable && !(s.t === "set" && !s.dst.captured && movable(s.val)))) n = i + 1;
+          if (clobbered || read.has(p.v) || (!p.movable && !(s.t === "set" && !s.dst.captured && movable(s.val)))) n = i + 1;
         }
         flush(n);
       };

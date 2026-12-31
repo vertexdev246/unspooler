@@ -14,6 +14,27 @@ const MUTATORS = new Set(["push", "pop", "shift", "unshift", "splice", "reverse"
 const MAX_CALLS = 20000;
 const DECODER_HINT = /fromCharCode|charCodeAt|\batob\b|decodeURIComponent|unescape|\.split\(|\.shift\(|\[\s*["']|["'`]\s*\[[^;]*\^/;
 
+/**
+ * What a decoder may look at without that making it impure: keys are often
+ * mixed with a fingerprint of the machine. Reading is fine, calling or changing
+ * is not, and the result only counts if another machine gives the same one.
+ */
+const MACHINE = new Set(["navigator", "screen", "document", "devicePixelRatio", "innerWidth", "innerHeight", "outerWidth", "outerHeight", "Buffer"]);
+const OTHER_MACHINE = `globalThis.screen = { width: 1919, height: 1079, colorDepth: 24 };
+globalThis.navigator = { language: "xx-YY", languages: ["xx-YY", "zz"], hardwareConcurrency: 7, userAgent: "other", platform: "other", maxTouchPoints: 3 };
+globalThis.devicePixelRatio = 2; globalThis.innerWidth = 801; globalThis.innerHeight = 603; globalThis.outerWidth = 907; globalThis.outerHeight = 705;\n`;
+function onlyLooksAt(p) {
+  let up = p.parentPath;
+  if (!up.isMemberExpression() || p.key !== "object") return !up.isAssignmentExpression() && !up.isUpdateExpression() && !(up.isCallExpression() || up.isNewExpression());
+  if (p.node.name === "Buffer") return t.isIdentifier(up.node.property, { name: "from" });
+  let key = up.key;
+  while (up.isMemberExpression()) {
+    key = up.key;
+    up = up.parentPath;
+  }
+  return !(up.isAssignmentExpression() && key === "left") && !up.isUpdateExpression() && !up.isUnaryExpression({ operator: "delete" }) && !(up.isCallExpression() && key === "callee");
+}
+
 const isStatementInList = (p) => Array.isArray(p.container) && p.listKey === "body";
 /** the enclosing statement (member of a statement list) */
 function statementOf(path) {
@@ -46,13 +67,15 @@ const within = (path, statements) => !!path.find((p) => statements.has(p.node));
 /** every binding a statement reads or writes that is declared outside it, or null if it uses something unsafe */
 function outsideBindings(statement) {
   const out = new Set();
+  out.machine = false;
   let ok = true;
   const root = statement.node;
   const visit = (p, name) => {
     const b = p.scope.getBinding(name);
     if (!b) {
       const plain = name === "Function" && p.parentPath.isMemberExpression() && p.key === "object" && t.isIdentifier(p.parent.property, { name: "prototype" });
-      if (!SAFE_GLOBALS.has(name) && !plain) ok = false;
+      if (MACHINE.has(name) && onlyLooksAt(p)) out.machine = true;
+      else if (!SAFE_GLOBALS.has(name) && !plain) ok = false;
       return;
     }
     if (!b.path.find((q) => q.node === root)) out.add(b);
@@ -129,7 +152,7 @@ export function closureOf(binding, cache) {
   return result;
 }
 
-const constantArg = (n) => isLiteralNode(n) || t.isBigIntLiteral(n) || (t.isBinaryExpression(n) && constantArg(n.left) && constantArg(n.right));
+const constantArg = (n) => (t.isArrayExpression(n) && n.elements.length > 0 && n.elements.every((e) => e && constantArg(e))) || isLiteralNode(n) || t.isBigIntLiteral(n) || (t.isBinaryExpression(n) && constantArg(n.left) && constantArg(n.right));
 
 /** follow `var alias = decoder;` */
 function resolveFunction(binding, depth = 0) {
@@ -177,7 +200,7 @@ function splitDeclarations(root) {
   });
 }
 
-export function inlineDecoders(ast, { QuickJS, isMachineName }) {
+export function inlineDecoders(ast, { QuickJS, isMachineName, evidence }) {
   let root = programPath(ast);
   splitDeclarations(root);
   root = programPath(ast, true);
@@ -187,7 +210,15 @@ export function inlineDecoders(ast, { QuickJS, isMachineName }) {
   root.traverse({
     CallExpression(p) {
       const { callee, arguments: args } = p.node;
-      if (sites.length >= MAX_CALLS || !t.isIdentifier(callee) || !args.every(constantArg)) return;
+      if (sites.length >= MAX_CALLS || !args.every(constantArg)) return;
+      // `(function (x) { return table.decode(x); })(17)`, `table.decode(17)`
+      if (t.isFunction(callee) ? !callee.async && !callee.generator : evidence && t.isMemberExpression(callee) && t.isIdentifier(callee.object)) {
+        if (t.isFunction(callee) && (p.parentPath.isExpressionStatement() || (p.parentPath.isUnaryExpression() && p.parentPath.parentPath.isExpressionStatement()))) return;
+        const uses = outsideBindings(p);
+        if (uses?.size || (uses?.machine && evidence)) sites.push({ path: p, uses, name: t.isFunction(callee) ? null : callee.object.name });
+        return;
+      }
+      if (!t.isIdentifier(callee)) return;
       const binding = resolveFunction(p.scope.getBinding(callee.name));
       if (binding) sites.push({ path: p, binding, name: callee.name });
     },
@@ -198,6 +229,7 @@ export function inlineDecoders(ast, { QuickJS, isMachineName }) {
   // is mostly given data; a decoder is given constants all over the program
   const constantCalls = new Map(); // binding -> distinct constant calls
   for (const s of sites) {
+    if (s.uses) continue;
     const b = s.path.scope.getBinding(s.name);
     if (!constantCalls.has(b)) constantCalls.set(b, new Set());
     constantCalls.get(b).add(generate(s.path.node, { compact: true, comments: false }));
@@ -205,6 +237,9 @@ export function inlineDecoders(ast, { QuickJS, isMachineName }) {
   const isProgramLogic = (b) =>
     constantCalls.get(b).size < 3 &&
     b.referencePaths.some((r) => r.key === "callee" && r.parentPath.isCallExpression() && !r.parentPath.node.arguments.every(constantArg) && !r.findParent((p) => p.scope === b.path.scope && p.isFunction()));
+
+  const onlyConstants = (b) =>
+    isMachineName(b.identifier.name) && (constantCalls.get(b)?.size ?? 0) > 3 && b.referencePaths.every((r) => r.key === "callee" && r.parentPath.isCallExpression() && r.parentPath.node.arguments.every(constantArg));
 
   const statements = new Map();
   const declared = new Map(); // name -> binding, the flattened setup must be unambiguous
@@ -218,7 +253,9 @@ export function inlineDecoders(ast, { QuickJS, isMachineName }) {
       // only functions that look like decoding: a program's own `fib(10)` is
       // not something to "deobfuscate", however its name was mangled
       const source = [...c.statements.values()].map((s) => generate(s.node, { comments: false })).join("\n");
-      ok = DECODER_HINT.test(source);
+      // ... unless constants are all it is ever given: then its results are
+      // constants too, written in a roundabout way
+      ok = DECODER_HINT.test(source) || (evidence && onlyConstants(binding));
     }
     if (ok) {
       for (const b of c.bindings) declared.set(b.identifier.name, b);
@@ -228,7 +265,7 @@ export function inlineDecoders(ast, { QuickJS, isMachineName }) {
     return ok;
   };
 
-  const chosen = sites.filter((s) => !isProgramLogic(s.path.scope.getBinding(s.name)) && admit(s.binding) && declared.get(s.name) === s.path.scope.getBinding(s.name) && !within(s.path, statements));
+  const chosen = sites.filter((s) => s.uses ? [...s.uses].every((b) => admit(b) && s.path.scope.getBinding(b.identifier.name) === declared.get(b.identifier.name)) && !within(s.path, statements) : !isProgramLogic(s.path.scope.getBinding(s.name)) && admit(s.binding) && declared.get(s.name) === s.path.scope.getBinding(s.name) && !within(s.path, statements));
   if (!chosen.length) return null;
 
   // outermost statements only, in source order
@@ -243,25 +280,28 @@ export function inlineDecoders(ast, { QuickJS, isMachineName }) {
   if (!forward) return null;
   const backward = evaluateBatch(QuickJS, setup, unique, { reverse: true, timeoutMs: 4000 });
   if (!backward) return null;
+  const looks = [...statements.values(), ...chosen.filter((s) => s.uses).map((s) => s.path)].some((p) => outsideBindings(p)?.machine);
+  const elsewhere = looks ? evaluateBatch(QuickJS, OTHER_MACHINE + setup, unique, { timeoutMs: 4000 }) : forward;
+  if (!elsewhere) return null;
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  const value = unique.map((_, i) => (forward[i] && same(forward[i], forward[i + unique.length]) && same(forward[i], backward[i]) ? forward[i] : null));
+  const value = unique.map((_, i) => (forward[i] && same(forward[i], forward[i + unique.length]) && same(forward[i], backward[i]) && same(forward[i], elsewhere[i]) ? forward[i] : null));
 
   let replaced = 0;
   const names = new Set();
   for (const s of chosen) {
     const r = value[index.get(generate(s.path.node, { compact: true, comments: false }))];
-    if (!r || r[0] === "a" || r[0] === "u" || (r[0] !== "s" && !isMachineName(s.binding.identifier.name))) continue;
+    if (!r || r[0] === "a" || r[0] === "u" || (r[0] !== "s" && !isMachineName(s.uses ? [...s.uses][0]?.identifier.name ?? "a" : s.binding.identifier.name))) continue;
     const node = resultNode(r);
     if (!node) continue;
     s.path.replaceWith(node);
-    names.add(s.name);
+    if (s.name) names.add(s.name);
     replaced++;
   }
   if (!replaced) return null;
   const removed = removeDeadClosure(ast, statements);
   return {
     title: "Inline string decoder calls",
-    why: `${names.size} side-effect-free function(s) (${[...names].slice(0, 4).join(", ")}) called with constant arguments; evaluated ${replaced} call(s) in the sandbox${removed ? `, removed ${removed} now-unused helper statement(s)` : ""}`,
+    why: `${names.size || "some"} side-effect-free function(s) ${names.size ? `(${[...names].slice(0, 4).join(", ")}) ` : ""}called with constant arguments; evaluated ${replaced} call(s) in the sandbox${removed ? `, removed ${removed} now-unused helper statement(s)` : ""}`,
   };
 }
 

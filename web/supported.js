@@ -1,5 +1,6 @@
 /** What the site says Unspooler undoes. Every line here is backed by a test or by results in README.md. */
 const npm = (name) => `https://www.npmjs.com/package/${name}`;
+const gh = (name) => `https://github.com/${name}`;
 
 export const GROUPS = [
   {
@@ -12,6 +13,13 @@ export const GROUPS = [
       { name: "estrogen", url: npm("@sysce/estrogen"), tiers: ["No VM", "VM"], samples: ["estrogen", "estrogen-vm"], limit: "In VM mode, functions with classes, generators, async, spread or destructuring stay as bytecode." },
       { name: "jscvm", url: npm("@al007ex/jscvm"), tiers: ["Plain", "Minified"], samples: ["jscvm"] },
       { name: "obfuscate-vm", url: npm("obfuscate-vm"), tiers: ["All levels"], samples: ["obfuscate-vm"] },
+      { name: "VMX", url: gh("Nickyangtpe/VMX-JavaScript"), tiers: ["Standard", "Hardened", "Paranoid"], samples: ["vmx"] },
+      { name: "Cy JSVMP", url: gh("2833844911/cy_jsvmp"), samples: ["cy-jsvmp"] },
+      { name: "Twisted", url: gh("0xfffb/twisted"), samples: ["twisted"] },
+      { name: "facelessJsvmp", url: gh("Alanhays/facelessJsvmp"), samples: ["faceless-jsvmp"], limit: "Some scripts stay as bytecode." },
+      { name: "js-vm-obfuscator", also: "Obscura VM", url: gh("kusoidev/js-vm-obfuscator") },
+      { name: "obfuscatejs.com", url: "https://obfuscatejs.com/", tiers: ["None", "Low", "Medium", "High", "Paranoid"], samples: ["obfuscatejs-low", "obfuscatejs-paranoid"], limit: "Scripts with classes or for...of loops stay as bytecode." },
+      { name: "tsvmp.com", url: "https://tsvmp.com/en/", tiers: ["Difficulty 0, 1 and 2"], samples: ["tsvmp"], limit: "Difficulty 3 stays as bytecode." },
       { name: "js-confuser-vm", url: "https://github.com/MichaelXF/js-confuser-vm", samples: ["js-confuser-vm"] },
       { name: "js-virtualizer", limit: "Needs the VM file that was generated with the script." },
     ],
@@ -26,6 +34,11 @@ export const GROUPS = [
       { name: "AfterPack", url: npm("@afterpack/core"), tiers: ["Light", "Medium", "Hard", "Extreme"], samples: ["afterpack-light", "afterpack-hard"] },
       { name: "egodeath", url: npm("egodeath"), tiers: ["3k", "20k", "200k tokens"], samples: ["egodeath"] },
       { name: "Obscura.js", url: npm("obscura-js"), tiers: ["Low", "Medium", "High"], samples: ["obscura"] },
+      { name: "Husk", url: gh("LLCForge/Husk-JS"), tiers: ["Min", "Balanced", "Max", "Fortress", "Paranoid"], samples: ["husk-balanced", "husk-fortress"] },
+      { name: "CloakJS", url: gh("Infinitode/CloakJS"), tiers: ["Low", "Medium", "High", "Extreme"], samples: ["cloakjs-high", "cloakjs-extreme"] },
+      { name: "ShroudJS", url: gh("chrisch88dev/shroudjs"), tiers: ["1, 2 and 4 rounds"], samples: ["shroudjs"] },
+      { name: "Javascript-Cool", also: "JScool", url: gh("ktn1703/Javascript-Cool"), tiers: ["All settings"] },
+      { name: "js-Z", url: gh("Kimbatt/js-Z"), samples: ["js-z"] },
       { name: "webfuscator", url: npm("webfuscator"), tiers: ["All settings"], samples: ["webfuscator"] },
       { name: "JSArmor", url: npm("jsarmor"), samples: ["jsarmor"] },
       { name: "Sojson / jsjiami", tiers: ["V4", "V5", "V6", "V7"], samples: ["jsjiami-v6"], limit: "V1 to V3, and V8 and later, are not supported." },
@@ -78,7 +91,7 @@ export const TECHNIQUES = [
 export const LIMITS = [
   "Names the obfuscator threw away cannot be recovered. They get short readable ones.",
   "Code that needs a real server, browser or secret key can come out incomplete.",
-  "Virtual machines that are not listed may stay as bytecode.",
+  "Virtual machines that are not listed may stay as bytecode. Byteveil, KrakVM and jsvmp.top are three that do.",
   "Scripts around 1 MB can take half a minute.",
 ];
 

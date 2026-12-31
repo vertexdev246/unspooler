@@ -15,7 +15,7 @@ import { MARK } from "./entries.mjs";
 import { STEP } from "./steps.mjs";
 import { Sym, sym, walk, mapChildren, same } from "../vm/sym.mjs";
 import * as opt from "../vm/opt.mjs";
-import { Evaluator, Env, Halt, Fork, GuestThrow, PeError, Report, Ret, isPlain } from "./eval.mjs";
+import { Evaluator, Env, Halt, Fork, GuestThrow, PeError, Report, Ret, VAR, isPlain } from "./eval.mjs";
 
 const TEMP = 1_000_000;
 const PROBE = 4_000_000_000; // temporaries of steps that are only looked at
@@ -23,7 +23,12 @@ const MAX_STATES = 60_000;
 const MAX_FORKS = 16;
 const FIELDS = ["obj", "key", "val", "fn"];
 
-class Restart { }
+/** names a program may take for granted, depending on where it is meant to run */
+const MACHINE = new Set(["window", "self", "global", "frames", "document", "navigator", "location", "process", "require", "module", "exports", "__dirname", "__filename"]);
+
+export class Restart { }
+
+const OWN = new Set(["name", "length", "prototype", "caller", "arguments"]);
 
 export class Lifter {
   /**
@@ -33,16 +38,13 @@ export class Lifter {
    * @param steps for a program that runs in several calls (see steps.mjs): what
    * each of them declares
    */
-  constructor(ast, site, { deadline, maxSteps, outer = null, steps = null } = {}) {
+  constructor(ast, site, { deadline, maxSteps, outer = null, steps = null, source = null } = {}) {
     this.site = site;
     this.outer = outer;
     this.steps = steps;
     this.stage = 0;
-    const I = (this.I = new Evaluator({ deadline, maxSteps }));
-    I.haltLoop = site.loop;
-    I.guard = site.guard;
-    I.ancestorNodes = new Set(site.path);
-    I.tuples = new WeakSet();
+    this.limits = { deadline, maxSteps, source };
+    this.start([]);
     this.ast = ast;
     this.live = new Set(); // slots and fields that are read before they are written
     this.containers = new Set(); // arrays that hold program values
@@ -54,11 +56,26 @@ export class Lifter {
   }
 
   // -------------------------------------------------------------------- boot
+  start(machine) {
+    const I = (this.I = new Evaluator({ ...this.limits, machine, deep: this.deep }));
+    const all = [this.site, ...(this.site.copies ?? [])];
+    I.haltLoops = new Set(all.map((s) => s.loop));
+    I.guards = new Set(all.map((s) => s.guard).filter(Boolean));
+    I.ancestorNodes = new Set(all.flatMap((s) => s.path));
+    I.tuples = new WeakSet();
+  }
+
+  /** interpreters that call themselves need more than this class has */
+  get deep() { return false; }
+
+  /** tell apart states by the constants among the program's operands */
+  get literal() { return false; }
+
   boot() {
     const I = this.I;
     I.hooks = {
       alloc: (o, node) => { if (node) this.nodeOf.set(o, node); return o; },
-      isCell: () => false, read() {}, write() {},
+      isCell: () => false, read() {}, write() {}, needed() {}, scopeSet: () => false, helper: (f, args, run) => run(), isScope: () => false, marker: () => false,
       emit: () => { throw new PeError("program value before the VM started"); },
       effect: () => { throw new PeError("program value before the VM started"); },
     };
@@ -66,6 +83,11 @@ export class Lifter {
       I.program(this.ast)();
     } catch (e) {
       if (e instanceof Halt) return this.entry(e.env);
+      const missing = e instanceof GuestThrow && e.value instanceof ReferenceError && /^(\S+) is not defined$/.exec(e.value.message)?.[1];
+      if (missing && MACHINE.has(missing) && !I.machine.includes(missing)) {
+        this.start([...I.machine, missing]);
+        return this.boot();
+      }
       if (e instanceof GuestThrow) throw new PeError("the runtime failed to start: " + (e.value?.message ?? String(e.value)));
       throw e;
     }
@@ -78,9 +100,13 @@ export class Lifter {
     let e = env;
     while (e && !e.scope.isFunction) e = e.p;
     if (!e?.fn) throw new PeError("the dispatch loop is not inside a function");
-    this.ancestors = [];
-    for (const n of this.site.path) { const a = I.ancestors.get(n); if (a) this.ancestors.push(a); }
     const arrow = !e.scope.names.has("arguments");
+    if (this.deep && !I.meta.get(e.fn).node.params.length && (arrow || !e.v[1].length)) {
+      // whatever led to the loop happens once: it is part of how the runtime starts
+      this.midway = true;
+      this.epoch = I.count + 1;
+      return { call: () => I.reached(env), start: env, thisv: undefined, args: [] };
+    }
     const thisv = arrow ? undefined : e.v[0];
     const args = arrow ? this.loopArguments(e) : e.v[1];
     const known = [thisv, ...args].map((o) => I.order.get(o)).filter((n) => n !== undefined);
@@ -144,7 +170,7 @@ export class Lifter {
     this.put(this.caches);
     this.resetSlots();
     if (this.outer) this.surround();
-    const main = { id: 0, info: { name: "", arrow: false, async: false }, root: true, heap: new Map([...this.rootHeap, ...this.touched]), call: root.call, thisv: root.thisv, args: root.args };
+    const main = { id: 0, info: { name: "", arrow: false, async: false }, root: true, heap: new Map([...this.rootHeap, ...this.touched]), call: root.call, start: root.start, thisv: root.thisv, args: root.args };
     if (this.outer) {
       main.callable = true;
       main.thisv = this.given.self(sym("this", { of: main }), main.thisv);
@@ -224,7 +250,7 @@ export class Lifter {
       readSlot: (env, i) => L.readSlot(env, i),
       writeSlot: (env, i) => L.writeSlot(env, i),
       read: (o, k) => L.readField(o, k),
-      write: (o, k) => L.writeField(o, k),
+      write: (o, k, v) => L.writeField(o, k, v),
     });
   }
 
@@ -320,13 +346,16 @@ export class Lifter {
       const node = this.nodeOf.get(v);
       // every part is looked at: one that is constant may sit in one that is not
       const parts = Object.values(Object.getOwnPropertyDescriptors(v)).map((d) => !d.get && !d.set && check(d.value));
-      const ok = !!node && !this.changing.has(node) && !this.promoted.has(v) && parts.every(Boolean);
+      const ok = !!node && !this.changing.has(node) && !this.holdsVariables(node) && !this.promoted.has(v) && parts.every(Boolean);
       pure.set(v, ok);
       return ok;
     };
     for (const o of [...saved.keys()]) if (!(o instanceof Env) && !this.isStatic(o)) check(o);
     for (const [o, ok] of pure) if (ok) this.fixed.add(o);
   }
+
+  /** objects made here are scopes of the program */
+  holdsVariables() { return false; }
 
   resetSlots() {
     for (const s of this.slots.values()) s.env.v[s.i] = s.first;
@@ -443,9 +472,15 @@ export class Lifter {
     return seen;
   }
 
+  /** a value of the program, or a new object with one in it */
+  mentions(v, depth = 0) {
+    if (v instanceof Sym) return v.k !== "this" && v.k !== "args";
+    return depth < 4 && isPlain(v) && !this.isStatic(v) && Object.values(v).some((x) => this.mentions(x, depth + 1));
+  }
+
   contents(objects) {
     const out = new Map();
-    for (const o of objects) out.set(o, o instanceof Env ? o.v.slice() : Array.isArray(o) ? o.slice() : { ...o });
+    for (const o of objects) out.set(o, o instanceof Env ? o.v.slice() : o instanceof Map ? new Map(o) : Array.isArray(o) ? o.slice() : { ...o });
     return out;
   }
 
@@ -453,6 +488,7 @@ export class Lifter {
     for (const [o, c] of saved) {
       if (this.fixed.has(o)) continue;
       if (o instanceof Env) { for (let i = 0; i < c.length; i++) o.v[i] = c[i]; o.v.length = c.length; }
+      else if (o instanceof Map) { o.clear(); for (const [k, v] of c) o.set(k, v); }
       else if (Array.isArray(o)) { o.length = c.length; for (let i = 0; i < c.length; i++) o[i] = c[i]; }
       else {
         for (const k of Object.keys(o)) if (!(k in c)) delete o[k];
@@ -472,25 +508,28 @@ export class Lifter {
    * puts back, and the registers its program values have to be moved to.
    */
   capture(env, settle, names = null) {
+    const scopes = new Map();
     const parts = [], saved = new Map(), moves = [], seen = new Map(), stacks = [], cells = new Set();
     const put = (s) => parts.push(s);
     const register = (path, v) => {
       let i = this.registers.get(path);
       if (i === undefined) this.registers.set(path, (i = this.registers.size));
+      if (this.deep && settle) this.fed(path, v);
       moves.push([i, this.I.value(v)]);
       return sym("reg", { i });
     };
     const constant = (v) => v.k === "this" || v.k === "args";
     const visit = (v, path, edge, inContainer) => {
       if (v instanceof Sym) {
-        if (constant(v) && !inContainer) { put(v.k + v.of.id); return v; }
+        if (constant(v) && (!inContainer || (this.literal && v.k === "this"))) { put(v.k + v.of.id); return v; }
+        if (!settle && this.deep) { put("u"); return this.unknown(); }
         if (!settle) { put("?"); return v; }
         put("R");
         return register(path, v);
       }
       const type = typeof v;
       if (v === null || (type !== "object" && type !== "function")) {
-        if (inContainer && settle) { put("R"); return register(path, v); }
+        if (inContainer && settle && (!this.literal || this.scattered || (type === "number" && this.counts(path, v)))) { put("R"); return register(path, v); }
         put(Object.is(v, -0) ? "-0" : type === "string" ? JSON.stringify(v) : type === "symbol" ? "s" : String(v));
         return v;
       }
@@ -505,6 +544,8 @@ export class Lifter {
         seen.set(v, seen.size);
         put("f" + this.I.id(m.node));
         visit(m.env, path + "()", edge, false);
+        // what the runtime has to remember of a function it may keep there
+        if (this.deep) for (const k of Object.getOwnPropertyNames(v)) if (!OWN.has(k)) { put(`.${k}=`); visit(v[k], `${path}.${k}`, `${edge}.${k}`, false); }
         return v;
       }
       if (v instanceof Env) {
@@ -513,20 +554,45 @@ export class Lifter {
         const copy = v.v.slice();
         saved.set(v, copy);
         put("E" + v.scope.id + "(");
+        // an interpreter that called itself has several of the same scope
+        const again = scopes.get(v.scope) ?? 0;
+        scopes.set(v.scope, again + 1);
+        const old = !(this.I.order.get(v) > this.booted); // helpers the function calls may need it
         for (const [name, i] of v.scope.names) {
           const key = this.slotKey(v, i);
-          if (names ? !names.has(name) : !this.live.has(key)) { copy[i] = undefined; continue; }
-          copy[i] = visit(v.v[i], key, key, false);
+          if (names ? !(names.has(name) || (this.deep && old)) || (this.deep && !this.live.has(key)) : !this.live.has(key)) { copy[i] = undefined; continue; }
+          if (this.deep && settle && !again && v.v[i] instanceof Sym && !constant(v.v[i])) this.varies(key, name);
+          if (this.deep && settle && !again && !(v.v[i] instanceof Sym) && this.widen(key, name, v.v[i])) { put("R,"); copy[i] = register(again ? `${key}'${again}` : key, v.v[i]); continue; }
+          copy[i] = visit(v.v[i], again ? `${key}'${again}` : key, key, false);
           put(",");
         }
         put(")");
         visit(v.p, path + "^", edge, false);
         return v;
       }
+      if (this.deep && v instanceof Map && !this.isStatic(v)) {
+        seen.set(v, seen.size);
+        const copy = new Map();
+        saved.set(v, copy);
+        put("M{");
+        for (const [k, x] of v) {
+          if (!settle && x instanceof Sym && !constant(x)) this.unsettled(v, k);
+          put(typeof k === "object" ? "#" + this.idOf(k) : String(k));
+          put(":");
+          if (settle && x !== VAR && this.loose(`${path}.${String(k)}`, x)) { put("R,"); copy.set(k, register(`${path}.${String(k)}`, x)); continue; }
+          copy.set(k, x === VAR ? x : visit(x, `${path}.${String(k)}`, edge + ".get", !this.isRecord(x)));
+          put(x === VAR ? "v," : ",");
+        }
+        // what else hangs on it, such as the scope around this one
+        for (const k of Object.keys(v)) if (v[k] !== null && typeof v[k] === "object") { put(k + "="); visit(v[k], `${path}.${k}`, edge + "." + k, false); }
+        put("}");
+        return v;
+      }
       if (!isPlain(v) || this.isStatic(v)) { put("#" + this.idOf(v)); return v; }
       seen.set(v, seen.size);
       if (Array.isArray(v)) {
         const tuple = this.I.tuples.has(v);
+        if (v.length && v.every((x) => x === VAR)) { put(`v[${v.length}]`); saved.set(v, v.slice()); return v; }
         if (inContainer && settle) { seen.delete(v); put("R"); return register(path, v); }
         let holds = this.containers.has(edge) && !tuple;
         if (!holds && settle && !tuple && v.some((x) => x instanceof Sym && !constant(x))) { this.containers.add(edge); this.restart = true; }
@@ -535,10 +601,20 @@ export class Lifter {
         if (holds) {
           const at = parts.length;
           let own = "";
+          const kinds = [];
           for (let i = 0; i < v.length; i++) {
             const from = parts.length;
+            if (this.literal) kinds.push("");
             copy[i] = visit(v[i], `${path}[${i}]`, edge + "[]", true);
+            if (this.literal) kinds[i] = parts.slice(from).join("");
             if (this.isRecord(v[i])) own += `${i}:${parts.slice(from).join("")};`;
+          }
+          if (this.literal) {
+            put("]");
+            const runs = [];
+            v.forEach((x, i) => { if (kinds[i] !== "R") return; if (kinds[i - 1] === "R") runs.at(-1).push(i); else runs.push([i]); });
+            stacks.push({ path, runs, kinds, from: at, to: parts.length });
+            return v;
           }
           parts.length = at;
           put("[" + v.length + own + "]");
@@ -546,7 +622,11 @@ export class Lifter {
           return v;
         }
         put("[");
-        for (let i = 0; i < v.length; i++) { copy[i] = visit(v[i], `${path}[${i}]`, edge + "[]", holds); put(","); }
+        for (let i = 0; i < v.length; i++) {
+          const place = `${path}[${i}]`;
+          copy[i] = settle && this.literal && !(v[i] instanceof Sym && constant(v[i])) && !(typeof v[i] === "string" && /^[\w$]+$/.test(v[i])) && this.loose(place, v[i]) ? (put("R"), register(place, v[i])) : visit(v[i], place, edge + "[]", holds);
+          put(",");
+        }
         put("]");
         return v;
       }
@@ -557,15 +637,21 @@ export class Lifter {
       for (const k of Object.keys(v)) {
         const d = Object.getOwnPropertyDescriptor(v, k);
         if (d.get || d.set) throw new PeError("the machine state has accessors");
-        if (!this.live.has("." + k) && !/^\d+$/.test(k)) { copy[k] = d.value; continue; }
+        if (d.value === VAR) { put(k + "=v,"); copy[k] = VAR; continue; }
+        if (this.deep && !settle && d.value instanceof Sym && !constant(d.value)) this.unsettled(v, k);
+        const program = this.literal && settle && this.mentions(d.value);
+        if (!program && !this.live.has("." + k) && !/^\d+$/.test(k)) { copy[k] = d.value; continue; }
         put(k + ":");
+        if (this.deep && settle && ((typeof d.value === "function" && this.nodeOf.has(v)) || this.isDynamic(v, k)) && this.loose(`${path}.${k}`, d.value)) { put("R,"); copy[k] = register(`${path}.${k}`, d.value); continue; }
         copy[k] = visit(d.value, `${path}.${k}`, "." + k, false);
         put(",");
       }
       put("}");
+      if (this.deep) { const up = Object.getPrototypeOf(v); if (up && up !== Object.prototype) { put("^"); visit(up, path + "^", edge + "^", false); } }
       return v;
     };
     visit(env, "", "", false);
+    this.surroundings(visit, put, settle);
     const slots = new Map();
     if (settle) for (const s of this.slots.values()) {
       if (!this.live.has(s.key)) continue;
@@ -579,10 +665,15 @@ export class Lifter {
       records.set(place, { cell, value: visit(value, place, place, false) });
     }
     for (const o of this.touched.keys()) if (!saved.has(o)) saved.set(o, o.slice()); // filled while running
+    if (this.midway) for (const o of this.caches.keys()) if (!saved.has(o)) saved.set(o, { ...o });
     const key = parts.join("");
+    if (this.literal) return { key, shape: outline(parts, stacks), stacks, saved, slots, records, moves, env };
     for (const x of stacks) parts[x.at] = "[*]";
     return { key, shape: stacks.length ? parts.join("") : key, stacks, saved, slots, records, moves, env };
   }
+
+  /** what else the state consists of (see nested.mjs) */
+  surroundings() {}
 
   /**
    * Some compilers leave the value of a statement on the stack, so that the
@@ -674,6 +765,8 @@ export class Lifter {
   restore(state) {
     this.stage = state.stage ?? 0;
     this.records = new Map(state.records);
+    // a table and what it was made from have to fit together
+    if (this.midway) for (const all of [this.touched, this.caches]) for (const [o, first] of all) if (!state.saved.has(o)) this.put([[o, first]]);
     this.put(state.saved);
     for (const s of this.slots.values()) s.env.v[s.i] = state.slots.has(s.key) ? state.slots.get(s.key) : undefined;
   }
@@ -685,6 +778,9 @@ export class Lifter {
     return set;
   }
 
+  /** the variables a function needs once it is called */
+  uses({ node }) { return this.names(node); }
+
   closure(f) {
     const m = this.I.meta.get(f);
     if (this.isStatic(f) && f !== this.functions[0].call) {
@@ -692,7 +788,7 @@ export class Lifter {
       const key = "static" + this.idOf(f);
       return this.func(key, f, new Map(), m);
     }
-    const state = this.capture(m.env, false, this.names(m.node));
+    const state = this.capture(m.env, false, this.uses(m));
     if (state.key.includes("?")) throw new PeError("a function captures an intermediate value");
     return this.func(`${this.I.id(m.node)}|${state.key}`, f, state.saved, m);
   }
@@ -716,16 +812,23 @@ export class Lifter {
   }
 
   // ------------------------------------------------------------ running steps
+  /** a runtime may have a copy of its loop for callbacks, or for async functions */
+  siteOf(env) {
+    const { node } = this.I.loopParts.get(env.scope);
+    return this.site.copies?.find((s) => s.loop === node) ?? this.site;
+  }
+
   /** leave the loop's function the way the iteration says */
   resume(env, thrown = null) {
-    const { loopParts } = this.I;
+    const loop = this.I.loopParts.get(env.scope);
+    const ancestors = this.siteOf(env).path.map((n) => this.I.ancestors.get(n)).filter(Boolean);
     let c;
     const guard = (f) => {
       try { c = f(); thrown = null; } catch (e) { if (!(e instanceof GuestThrow)) throw e; thrown = e; }
     };
-    if (!thrown) guard(() => loopParts.iterate(env));
-    let { scope } = loopParts, at = env;
-    for (const a of this.ancestors) {
+    if (!thrown) guard(() => loop.iterate(env));
+    let { scope } = loop, at = env;
+    for (const a of ancestors) {
       while (scope !== a.scope) { scope = scope.parent; at = at.p; }
       if (!thrown) guard(() => a.after(at, c));
       else if (thrown.value instanceof Error) throw new Report(thrown.value);
@@ -773,11 +876,15 @@ export class Lifter {
         }
         else if (e instanceof Report || e.value instanceof Error) out = { t: "bad", error: e.error ?? e.value };
         else if (e instanceof GuestThrow) out = { t: "thr", val: e.value };
-        else throw e;
+        else if (this.deep && this.found.length && !(e instanceof Restart)) {
+          // no wonder it failed: it read what earlier steps should have kept
+          for (const k of this.found) this.live.add(k);
+          throw new Restart();
+        } else throw e;
       }
       if ("val" in out) out.val = this.finish(out);
       // what an error report looks at does not matter
-      if (this.found.length && !(out.t === "bad" && this.I.reports.has(out.error))) { for (const k of this.found) this.live.add(k); this.restart = true; }
+      if (this.found.length && !(!this.deep && out.t === "bad" && this.I.reports.has(out.error))) { for (const k of this.found) this.live.add(k); this.restart = true; }
       out.effects = this.effects;
       used = Math.max(used, this.temps);
       return out;
@@ -938,11 +1045,11 @@ export class Lifter {
 
   /** the regions a state is protected by, outermost first */
   handlers(state, target, add, emitTree, place) {
-    const { guard } = this.site;
+    const { guard, path } = this.siteOf(state.env);
     if (!guard) return [];
     const exc = sym("exc");
     this.phase = "catch";
-    const inside = !this.site.path.includes(guard);
+    const inside = !path.includes(guard);
     this.I.sprung = !inside;
     const tree = this.explore(() => this.restore(state), () => {
       if (!inside) return this.resume(state.env, new GuestThrow(exc));
@@ -951,6 +1058,11 @@ export class Lifter {
       return this.resume(state.env);
     });
     if (!this.I.sprung) return []; // the loop is left before it gets to the `try`
+    return this.protect(tree, exc, target, add, emitTree, place);
+  }
+
+  /** what `tree` does with the exception is a handler, unless it passes it on */
+  protect(tree, exc, target, add, emitTree, place) {
     if (tree.t === "thr" && tree.val === exc) return [];
     if (tree.t !== "next") return []; // the loop ends before anything can go wrong
     tree.state = place(tree.state);
@@ -1010,6 +1122,8 @@ export class Lifter {
         for (const k of ["val", "c"]) if (b.term[k] !== undefined) b.term[k] = f(b.term[k]);
       }
     };
+    // the scopes around a function are carried along, whether it looks at them or not
+    if (this.deep) for (const fn of this.functions) dropDeadRegisters(fn.cfg);
     for (const fn of this.functions) {
       // the arguments: named parameters, unless `arguments` itself is used
       let whole = false, max = -1;
@@ -1019,8 +1133,8 @@ export class Lifter {
         if (e.k === "args") whole = true;
         if (e.k === "member" || true) for (const c of kids(e)) look(c);
       };
-      fn.uses = { own: false, outer: new Set() };
-      each(fn, (e) => { look(e); walk(e, (n) => { if (n.k === "this" || n.k === "args") { if (n.of === fn) fn.uses.own = true; else if (n.of) fn.uses.outer.add(n.of); } }); return e; });
+      fn.uses = { own: false, args: false, outer: new Set() };
+      each(fn, (e) => { look(e); walk(e, (n) => { if (n.k === "this" || n.k === "args") { if (n.of === fn) fn.uses[n.k === "args" ? "args" : "own"] = true; else if (n.of) fn.uses.outer.add(n.of); } }); return e; });
       fn.params = [];
       const count = Math.min(max + 1, 64);
       for (let i = 0; i < count; i++) { const v = new opt.Var(fn); v.param = i; fn.params.push(v); }
@@ -1033,7 +1147,8 @@ export class Lifter {
         if (e.k === "this") return e.of ? sym("this") : e;
         return mapChildren(e, rewrite);
       };
-      void whole;
+      // an arrow function has parameters of its own, but no `arguments`
+      if (fn.uses.args && (whole || !fn.info.arrow)) fn.uses.own = true;
       each(fn, rewrite);
     }
     for (const fn of this.functions) if (!fn.root && !fn.uses.own && fn.uses.outer.size) fn.info.arrow = true;
@@ -1104,6 +1219,17 @@ function dropDeadRegisters({ blocks }) {
     }
   }
   for (const id of ids) flow(blocks.get(id), true);
+}
+
+/** a state's key without what lies on its stacks */
+function outline(parts, stacks) {
+  let at = 0, out = "";
+  for (const s of [...stacks].sort((a, b) => a.from - b.from)) {
+    if (s.from < at) continue; // inside another one
+    out += parts.slice(at, s.from).join("") + "[*";
+    at = s.to - 1;
+  }
+  return out + parts.slice(at).join("");
 }
 
 /** the scopes a state's key mentions */

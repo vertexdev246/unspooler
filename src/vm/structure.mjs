@@ -11,7 +11,8 @@ export class StructureError extends Error {}
 
 // ------------------------------------------------------------- graph analysis
 
-function analyse(cfg) {
+/** the order control reaches the blocks in, and the block each one is always reached through */
+export function dominators(cfg) {
   const { blocks, entry } = cfg;
   const post = [];
   const state = new Set([entry]);
@@ -45,6 +46,12 @@ function analyse(cfg) {
       if (idom.get(id) !== d) { idom.set(id, d); changed = true; }
     }
   }
+  return { order, rpo, preds, idom };
+}
+
+function analyse(cfg) {
+  const { blocks, entry } = cfg;
+  const { order, rpo, preds, idom } = dominators(cfg);
   const dominates = (a, b) => {
     while (rpo.get(b) > rpo.get(a)) b = idom.get(b);
     return a === b;

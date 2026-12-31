@@ -6,7 +6,11 @@ import { parse, generate } from "../src/unspool/ast.mjs";
 import { loadSandbox } from "../src/unspool/sandbox.mjs";
 import { foldConstants, inlineProxies, removeDeadBranches, normalizeLiterals } from "../src/unspool/simplify.mjs";
 import { unflattenMachines } from "../src/unspool/flow.mjs";
-import { inlineEval, foldRandomTests, removeUnusedCalculations } from "../src/unspool/cleanup.mjs";
+import { inlineEval, foldRandomTests, removeUnusedCalculations, removeIdleStatements } from "../src/unspool/cleanup.mjs";
+import { unflattenSwitches } from "../src/unspool/simplify.mjs";
+import { inlineDecoders } from "../src/unspool/decoders.mjs";
+import { solveFingerprint, freezeOwnText } from "../src/unspool/selftext.mjs";
+import { unspool } from "../src/unspool/engine.mjs";
 import { settleCaches, inlineBuiltinNames, dropDummyParameters, inlineCallHelpers, removeImpossibleTests, removeIdleTimers } from "../src/unspool/calls.mjs";
 
 const QuickJS = await loadSandbox();
@@ -63,3 +67,39 @@ check("a state machine with a loop in it", unflattenMachines,
   `function f(n) { var s = 3, i; while (true) { switch (s) { case 3: i = 0; s = 9; break; case 9: s = i < n ? 5 : 1; break; case 5: use(i); i++; s = 9; break; case 1: return i; } } }`,
   `function f(n) { var i; i = 0; while (i < n) { use(i); i++; } return i; }`);
 check("a switch on a value from outside stays", unflattenMachines, `function f(s) { while (true) { switch (s) { case 1: s = next(); break; case 2: return; } } }`);
+
+check("a list of steps is walked", unflattenSwitches,
+  `function f() { var o = ["2", "0", "1"], i = 0; while (i < o.length) { switch (o[i++]) { case "0": b(); break; case "1": c(); break; case "2": a(); break; } } }`,
+  `function f() { a(); b(); c(); }`);
+check("a list that is changed on the way stays", unflattenSwitches,
+  `function f() { var o = ["2", "0"], i = 0; while (i < o.length) { switch (o[i++]) { case "0": b(o); break; case "2": a(); break; } } }`);
+
+check("statements nobody would notice", removeIdleStatements, `[3, 1].sort(); Date.now(); go();`, `go();`);
+check("a statement that may do something stays", removeIdleStatements, `list.sort(); get.value; go();`);
+
+const DECODE = (key) => `function _d(a) { var s = ""; for (var i = 0; i < a.length; i++) s += String.fromCharCode(a[i] ^ ${key}); return s; }`;
+check("a decoder that looks at the machine to no effect", inlineDecoders, `${DECODE("(typeof navigator === \"undefined\" ? 1 : 1)")} use(_d([105, 104]));`, `use("hi");`);
+check("a decoder whose key depends on the machine stays", inlineDecoders, `${DECODE("(navigator.hardwareConcurrency === 7 ? 1 : 2)")} use(_d([105, 104]));`);
+
+test("a function's own text becomes a constant", () => {
+  const r = freezeOwnText(`function key() { return 12345; } console.log(key.toString().length);`, { QuickJS });
+  assert.match(r.code, /"function key\(\) \{ return 12345; \}"\.length/);
+  assert.equal(freezeOwnText(`var list = [1, 2, 3]; console.log(list.toString());`, { QuickJS }), null);
+});
+
+test("the machine a program was built for is found", () => {
+  const print = `function print() { return [screen.width, screen.height, navigator.language, navigator.hardwareConcurrency, devicePixelRatio].join("|").length * 7 + navigator.hardwareConcurrency; }`;
+  const guard = (cores) => `${print.replace("screen.width, screen.height, ", "typeof screen === 'undefined' ? 0 : screen.width, typeof screen === 'undefined' ? 0 : screen.height, ")} if (print() !== ${cores}) throw new Error("wrong machine"); console.log("ok");`;
+  // 0|0|en-US|12| has 13 characters
+  const r = solveFingerprint(guard(13 * 7 + 12), { QuickJS });
+  assert.ok(r);
+  assert.match(r.code, /if \(103 !== 103\)/);
+  assert.equal(solveFingerprint(guard(-1), { QuickJS }), null);
+});
+
+test("a program that prints one of its functions is left alone", async () => {
+  const code = `function greet(name) { return "hi " + name; }\nconsole.log(greet.toString());`;
+  const r = await unspool(code);
+  assert.deepEqual(r.steps, []);
+  assert.match(r.code, /greet\.toString\(\)/);
+});

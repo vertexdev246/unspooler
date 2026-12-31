@@ -30,7 +30,7 @@
   }
   function Z(B, K) {
     var x;
-    var D = B + "#" + "lighthouse-7";
+    var D = B + "#lighthouse-7";
     var j = 7;
     var L = 0;
     while (L < D.length) {

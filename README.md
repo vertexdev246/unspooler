@@ -38,12 +38,16 @@ Techniques are chosen from structure and behaviour, not from the obfuscator's na
 | --- | --- |
 | Text encodings | `javascript:` / `data:` URLs, HTML `<script>` carriers, invisible-character and binary-digit encodings. |
 | Run-time unpacking | Anything that ends in `eval`, `Function`, `.constructor` or a timer string: packers, JSFuck-style alphabets, emoji / kaomoji encoders, home-made ciphers. The payload is captured in the sandbox. |
+| Self-inspection | The program is watched while it reads the text of its own functions, or a fingerprint of the machine that is part of its keys, and those reads become constants (`src/unspool/selftext.mjs`). |
+| Guards | A part that only watches for debuggers, replaced builtins or lost time is taken out, and put back if the program then does anything else in the sandbox (`src/unspool/guards.mjs`). |
 | String decoders | Side-effect-free functions called with constant arguments, found by dataflow, evaluated in the sandbox and inlined. |
 | Call wrappers and caches | Helpers are run on stand-ins; the ones that only pass a call on are removed. So are strings built on first use, builtins kept under other names, dummy parameters and timers that run nothing (`src/unspool/calls.mjs`). |
 | Control flow | A loop around a switch is simulated one state at a time and written back as ifs and loops (`src/unspool/flow.mjs`). Programs merged into one numbered function are split again (`src/unspool/dispatch.mjs`). |
 | Impossible tests | Comparisons are decided by working out which numbers each side can be, or by trying every value a random number can take. |
 | Simplification | Constant folding (charcode, base64, XOR …), proxy wrappers and storage objects, opaque predicates, dead code, switch-based flattening, debugger traps, escaped literals. |
 | VM / bytecode | [js-confuser-vm](https://github.com/MichaelXF/js-confuser-vm) bytecode is lifted back to JavaScript, with a disassembly view (`src/vm/`). So are stack VMs that keep variables in scope objects, whatever their opcode numbers and names (`src/scopevm/`); classes and generators in those are not supported yet. Any other interpreter with an operand stack is specialized to its bytecode (`src/pe/`): the runtime is evaluated with the program's values left open, and what remains is the program. Generators, classes, spread, destructuring and some async runtimes are not supported there yet; such files are left as they are. |
+| Nested interpreters | Interpreters that call themselves for each block or function are run symbolically over their bytecode; scopes kept in objects or Maps become variables again (`src/pe/nested.mjs`). |
+| Interpreter clutter | Tables that hide objects behind numbers, two generators that always agree and stack pointers next to a stack are recognised by running them, and taken out (`src/pe/boxes.mjs`, `watch.mjs`, `depth.mjs`). |
 | Function wrappers | Programs cut into small arrow functions, state machines and computed constants are put back together by evaluating whatever does not depend on the program's input (`src/unspool/unwrap.mjs`). |
 
 Generic rewrites are compared against the original in the sandbox (same observable
@@ -68,6 +72,10 @@ On top of the generic techniques there are exact reversal passes for known tools
 | **JSArmor** | Single tier. Its self-checks can only print warnings, so they are removed and named in the notes. |
 | **obscura-rs**, **javascript-obfuscator-lite**, **kaadon-encrypt** | Undone on the test script. |
 | **webfuscator** | All settings — string tables, encoded strings, self-defence. |
+| **VMX**, **Cy JSVMP**, **Twisted**, **facelessJsvmp**, **js-vm-obfuscator** | Bytecode, through the lifter for interpreters that call themselves. |
+| **obfuscatejs.com**, **tsvmp.com** | Bytecode, the same way. All five strengths of the first and difficulty 0 to 2 of the second. |
+| **Husk**, **CloakJS**, **Javascript-Cool** | Every tier. Guards that only watch for debuggers or changed text are removed and named in the notes. |
+| **ShroudJS**, **js-Z** | Undone, including four rounds of ShroudJS. |
 | **JSDefender** | Self-defending eval layers decrypted, constant/JSFuck helpers folded, switch-in-a-loop state machines rebuilt. |
 | **Dean Edwards' packer**, **JSFuck**, **jjencode / aaencode** | Decoded statically. |
 | **jfogs**, **gnirts**, **js-virtualizer** | Decoded / lifted where the shape is proven. |
@@ -90,7 +98,7 @@ Open or drop these files:
 ## Limits
 
 No tool reverses every obfuscation. Expect incomplete results from virtual machines
-other than the ones listed, code that depends on a real browser, server or secret key,
+other than the ones listed (Byteveil, KrakVM and jsvmp.top, for example), code that depends on a real browser, server or secret key,
 payloads gated on the environment or time, and unfamiliar control-flow schemes. Names
 that the obfuscator removed cannot be recovered. Very large inputs (around 1 MB of
 obfuscated code) take tens of seconds.

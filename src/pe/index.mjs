@@ -7,6 +7,10 @@ import * as t from "@babel/types";
 import { createRequire } from "module";
 import { findLoops } from "./find.mjs";
 import { Lifter } from "./lift.mjs";
+import { NestedLifter } from "./nested.mjs";
+import { dropTwins, dropWatchdogs } from "./watch.mjs";
+import { dropBoxes } from "./boxes.mjs";
+import { measureStacks } from "./depth.mjs";
 import { PeError } from "./eval.mjs";
 import { findEntries, findInlineEntries, entryProgram, rebuild } from "./entries.mjs";
 import { findSteps, declareSteps } from "./steps.mjs";
@@ -114,4 +118,49 @@ export function devirtualizeStackVm(code, { deadline = Date.now() + 30_000, debu
   if (small) return small;
   if (NOT_STARTED.has(failure.message)) return { code, notes: [], stats: { ok: false } };
   return { code, notes: [`VM devirtualization failed: ${explain(failure)}.`], stats: { ok: false } };
+}
+
+/** loops that do as much as `site` does: the same interpreter, for callbacks or async functions */
+const copiesOf = (site, sites) => sites.filter((s) => s !== site && s.covers === site.covers && s.score > site.score * 0.8 && s.score * 0.8 < site.score);
+
+/**
+ * The same for interpreters that call themselves, keep their variables in
+ * objects of their own or spread their instructions over functions. What comes
+ * out rests on more guesses, so it always asks for proof.
+ */
+export function devirtualizeDeep(code, { deadline = Date.now() + 40_000, debug = false } = {}) {
+  const none = { code, notes: [], stats: { ok: false } };
+  if (typeof code !== "string" || !/\b(while|for)\b/.test(code)) return none;
+  let failure = null, ast, sites;
+  try {
+    ast = parse(code);
+    t.traverseFast(ast, (n) => {
+      if (n.type === "DoWhileStatement" && t.isLiteral(n.test) && n.test.value) n.type = "WhileStatement";
+    });
+    sites = findLoops(ast, { deep: true });
+    if (sites.length) { dropTwins(ast); dropWatchdogs(ast); dropBoxes(ast); measureStacks(ast); }
+  } catch {
+    return none;
+  }
+  for (const site of sites.slice(0, 3)) {
+    try {
+      const lifter = new NestedLifter(ast, { ...site, copies: copiesOf(site, sites) }, { source: code, deadline, literal: true });
+      const fns = lifter.program();
+      if (lifter.states < SMALLEST) continue;
+      const body = polish(fns, [], true);
+      // a script has nothing left to do that could wait for its last value
+      const last = body.at(-1);
+      if (t.isExpressionStatement(last) && t.isAwaitExpression(last.expression)) last.expression = last.expression.argument;
+      return {
+        code: babelGenerate(t.program(body), { comments: false, jsescOption: { minimal: true } }).code,
+        notes: [`Devirtualized VM bytecode: ${lifter.states} blocks, ${fns.length - 1} function(s).`],
+        stats: { ok: true, doubtful: true, functions: fns.length - 1 },
+      };
+    } catch (err) {
+      if (!failure || NOT_STARTED.has(failure.message)) failure = err;
+      if (debug) console.error(err.stack?.split("\n").slice(0, 8).join("\n"));
+    }
+  }
+  if (!failure || NOT_STARTED.has(failure.message)) return none;
+  return { ...none, notes: [`VM devirtualization failed: ${explain(failure)}.`] };
 }

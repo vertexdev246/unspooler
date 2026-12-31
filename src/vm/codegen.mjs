@@ -1,10 +1,13 @@
 /** IR expressions and statements -> Babel AST, with naming and declarations. */
 import * as t from "@babel/types";
-import { Sym, walk } from "./sym.mjs";
-import { structure, cleanList, StructureError } from "./structure.mjs";
+import { Sym, sym, walk, mapChildren } from "./sym.mjs";
+import { Var } from "./opt.mjs";
+import { structure, dominators, cleanList, StructureError } from "./structure.mjs";
 
 const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const RESERVED = new Set("break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public await arguments eval".split(" "));
+
+class CaughtOutside extends StructureError {}
 
 export class CodeGen {
   constructor(globals) {
@@ -58,7 +61,7 @@ export class CodeGen {
       case "glob": return t.identifier(e.name);
       case "this": return t.thisExpression();
       case "exc":
-        if (!this.catches.length) throw new StructureError("caught value used outside its handler");
+        if (!this.catches.length) throw new CaughtOutside("caught value used outside its handler");
         return t.identifier(this.catches[this.catches.length - 1]);
       case "bin": return t.binaryExpression(e.op, x(e.a), x(e.b));
       case "logic": return t.logicalExpression(e.op, x(e.a), x(e.b));
@@ -149,7 +152,7 @@ export class CodeGen {
     fn.used = new Set();
     const params = fn.params.map((v) => t.identifier(this.name(v)));
     if (fn.info.hasRest && params.length) params[params.length - 1] = t.restElement(params[params.length - 1]);
-    let body = cleanList(structure(fn, this));
+    let body = cleanList(this.structured(fn));
     const last = body[body.length - 1];
     if (last?.type === "ReturnStatement" && (!last.argument || last.argument.name === "undefined")) body.pop();
     body = forInLoops(body);
@@ -158,19 +161,68 @@ export class CodeGen {
     return { params, body };
   }
 
+  structured(fn) {
+    try {
+      return structure(fn, this);
+    } catch (err) {
+      if (!(err instanceof CaughtOutside)) throw err;
+      this.current = { fn };
+      this.catches = [];
+      holdCaught(fn);
+      return structure(fn, this);
+    }
+  }
+
   func(fn) {
-    if (fn.emitting) throw new StructureError("recursive closure definition");
+    if (fn.emitting) {
+      // a function that calls itself does so by its own name
+      if (fn.info.arrow) throw new StructureError("recursive closure definition");
+      return t.identifier(fn.ownName ??= this.fresh("f"));
+    }
     fn.emitting = true;
     const catches = this.catches;
     this.catches = [];
-    const { params, body } = this.body(fn);
-    this.catches = catches;
-    fn.emitting = false;
+    let made;
+    try {
+      made = this.body(fn);
+    } finally {
+      this.catches = catches;
+      fn.emitting = false;
+    }
+    const { params, body } = made;
     const { arrow, async } = fn.info;
-    if (!arrow) return t.functionExpression(null, params, t.blockStatement(body), false, !!async);
+    if (!arrow) return t.functionExpression(fn.ownName ? t.identifier(fn.ownName) : null, params, t.blockStatement(body), false, !!async);
     const only = body.length === 1 && body[0].type === "ReturnStatement" ? body[0].argument : null;
     return t.arrowFunctionExpression(params, only ?? t.blockStatement(body), !!async);
   }
+}
+
+/** what a handler leaves for the code after it is kept in a variable */
+function holdCaught(fn) {
+  const { blocks } = fn.cfg;
+  const { idom } = dominators(fn.cfg);
+  const held = new Map(); // handler block -> variable
+  const handlers = new Set();
+  for (const b of blocks.values()) if (b.term.t === "try") handlers.add(b.term.handler);
+  for (const id of idom.keys()) {
+    if (handlers.has(id)) continue;
+    let h = id;
+    while (!handlers.has(h)) {
+      if (idom.get(h) === h) break;
+      h = idom.get(h);
+    }
+    if (!handlers.has(h)) h = null; // several handlers lead here
+    const go = (e) => {
+      if (!(e instanceof Sym)) return e;
+      if (e.k !== "exc") return mapChildren(e, go);
+      if (!held.has(h)) held.set(h, new Var(fn));
+      return sym("var", { v: held.get(h) });
+    };
+    const b = blocks.get(id);
+    for (const s of b.stmts) for (const k of ["obj", "key", "val", "fn"]) if (s[k] !== undefined) s[k] = go(s[k]);
+    for (const k of ["val", "c"]) if (b.term[k] !== undefined) b.term[k] = go(b.term[k]);
+  }
+  for (const [h, v] of held) for (const to of h === null ? handlers : [h]) blocks.get(to).stmts.unshift({ t: "set", dst: v, val: sym("exc") });
 }
 
 /** `it = forin(o); for (;;) {…forNext…}` back into `for (k in o)` */
@@ -233,6 +285,7 @@ function declare(body, fn, gen) {
     const { left, right } = s.expression;
     pending.delete(v);
     if (right.type === "FunctionExpression" && v.defs === 1) {
+      if (right.id) t.traverseFast(right.body, (n) => { if (n.type === "Identifier" && n.name === right.id.name) n.name = left.name; });
       body[i] = t.functionDeclaration(left, right.params, right.body, false, right.async);
     } else body[i] = t.variableDeclaration("var", [t.variableDeclarator(left, right)]);
   }
